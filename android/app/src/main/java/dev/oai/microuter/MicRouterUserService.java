@@ -28,10 +28,12 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -122,6 +124,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
     private volatile int routeStartUnderruns;
     private volatile int lastWriteResult;
     private String mixRegistration;
+    private final Set<String> routeRepairAttempted = new HashSet<>();
 
     private HandlerThread captureMonitorThread;
     private Handler captureMonitorHandler;
@@ -572,8 +575,11 @@ public final class MicRouterUserService extends IMicRouter.Stub {
         AudioAttributes.Builder attributesBuilder = new AudioAttributes.Builder().setUsage(virtualSourceUsage);
         Method addTag = AudioAttributes.Builder.class.getMethod("addTag", String.class);
         addTag.invoke(attributesBuilder, "addr=" + mixRegistration);
-        boolean callRedirection = activeSources.contains("VOICE_COMMUNICATION")
-                || activeSources.contains("VOICE_CALL")
+        // VOICE_COMMUNICATION is a normal VoIP capture preset, not itself a call
+        // redirection request. Marking the injector this way for the common route
+        // sends ordinary MIC/Telegram recordings through Android's call-redirection
+        // path. Reserve the flag for telephony capture presets only.
+        boolean callRedirection = activeSources.contains("VOICE_CALL")
                 || activeSources.contains("VOICE_UPLINK")
                 || activeSources.contains("VOICE_DOWNLINK");
         if (callRedirection) {
@@ -629,6 +635,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
         int active = safeConfigs.size();
         int routed = 0;
         List<String> descriptions = new ArrayList<>();
+        List<AudioRecordingConfiguration> telegramSessionsNeedingRepair = new ArrayList<>();
         for (AudioRecordingConfiguration config : safeConfigs) {
             int source = config.getClientAudioSource();
             AudioDeviceInfo device = config.getAudioDevice();
@@ -638,6 +645,10 @@ public final class MicRouterUserService extends IMicRouter.Stub {
                     && device.getType() == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
                     && (mixRegistration == null || mixRegistration.equals(device.getAddress()));
             if (matchesOurSubmix) routed++;
+            if (!matchesOurSubmix && SOURCE_MIC == source
+                    && "org.telegram.messenger".equals(packageName)) {
+                telegramSessionsNeedingRepair.add(config);
+            }
             descriptions.add(packageName + ":" + sourceName(source) + "->" + deviceText
                     + (config.isClientSilenced() ? "(silenced)" : ""));
         }
@@ -659,6 +670,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
         activeSessionCount = active;
         routedSessionCount = routed;
         lastCaptureDetails = descriptions.isEmpty() ? "no recording sessions" : String.join(" | ", descriptions);
+        if (safeConfigs.isEmpty()) routeRepairAttempted.clear();
         if (routed == 0) {
             pcmQueue.clear();
             resetResampler();
@@ -667,6 +679,56 @@ public final class MicRouterUserService extends IMicRouter.Stub {
                 + " details=" + lastCaptureDetails);
         if (previousRouted != routed || previousActive != active || !previousDetails.equals(lastCaptureDetails)) {
             notifyCaptureState();
+        }
+        for (AudioRecordingConfiguration config : telegramSessionsNeedingRepair) {
+            String repairKey = "org.telegram.messenger:" + config.getClientAudioSessionId();
+            if (routeRepairAttempted.add(repairKey)) {
+                Log.w(TAG, "Telegram opened MIC on the built-in input; reapplying the Remote Submix "
+                        + "capture preference for active session " + repairKey);
+                Handler handler = captureMonitorHandler;
+                if (handler != null) handler.post(this::reapplyMicRouteForActiveTelegramSession);
+            }
+        }
+    }
+
+    /**
+     * Some app AudioRecord implementations pin the built-in mic when they open.
+     * Reapplying the system capture-preset role asks AudioPolicy to update routing
+     * for that already-active recorder, and the follow-up snapshot confirms the result.
+     */
+    private void reapplyMicRouteForActiveTelegramSession() {
+        Handler handler = captureMonitorHandler;
+        if (!autoRoutingEnabled || audioManager == null || handler == null) return;
+        try {
+            AudioDeviceInfo remoteSubmix = findRemoteSubmixInput();
+            Class<?> attributesClass = Class.forName("android.media.AudioDeviceAttributes");
+            Object attributes;
+            String deviceDescription;
+            if (remoteSubmix != null) {
+                attributes = attributesClass.getConstructor(AudioDeviceInfo.class).newInstance(remoteSubmix);
+                deviceDescription = deviceName(remoteSubmix);
+            } else {
+                // Android can temporarily omit the dynamic loopback input from
+                // getDevices() after another recorder opens. The policy mix and
+                // its stable registration address remain valid; use the same
+                // address-based AudioDeviceAttributes accepted during setup.
+                attributes = attributesClass.getConstructor(int.class, int.class, String.class)
+                        .newInstance(ROLE_INPUT, TYPE_REMOTE_SUBMIX, mixRegistration);
+                deviceDescription = "type=" + TYPE_REMOTE_SUBMIX + ",addr=" + mixRegistration
+                        + ",name=remote-submix (address fallback; input not enumerated)";
+            }
+            Method setPreferred = AudioManager.class.getMethod(
+                    "setPreferredDeviceForCapturePreset", int.class, attributesClass);
+            boolean accepted = Boolean.TRUE.equals(setPreferred.invoke(audioManager, SOURCE_MIC, attributes));
+            Log.i(TAG, "Reapplied MIC->RemoteSubmix for active Telegram recording: accepted=" + accepted
+                    + " device=" + deviceDescription);
+            handler.postDelayed(() -> {
+                if (autoRoutingEnabled && audioManager != null) {
+                    handleRecordingConfigurations(audioManager.getActiveRecordingConfigurations());
+                }
+            }, 150L);
+        } catch (Throwable error) {
+            Log.e(TAG, "Could not reapply Remote Submix to Telegram's active MIC recording", error);
         }
     }
 
