@@ -1,0 +1,5 @@
+Shizuku Mic Router v0.6.0
+
+This source release preserves the working v0.4.3 shell-attributed AudioTrack injector and adds: preferred Remote Submix routing per capture preset; system-wide AudioRecordingCallback monitoring; on-demand capture-state Binder callbacks; and a one-way PCM16 bridge from LibrePods.
+
+Build with JDK 17+, Android SDK Platform 35, Gradle 8.9, Android Gradle Plugin 8.7.3. Device validation is still required on the target PixelOS/Android 16 build.

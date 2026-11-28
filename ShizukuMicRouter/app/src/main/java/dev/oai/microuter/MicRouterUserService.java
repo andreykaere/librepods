@@ -1,0 +1,1129 @@
+package dev.oai.microuter;
+
+import android.content.AttributionSource;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecordingConfiguration;
+import android.media.AudioTrack;
+import android.media.AudioAttributes;
+import android.os.Binder;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Process;
+import android.os.SystemClock;
+import android.os.RemoteCallbackList;
+import android.util.Log;
+
+import androidx.annotation.Keep;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Shizuku UserService audio router. It keeps an AudioPolicy recorder mix registered,
+ * prefers its Remote Submix input for supported capture presets, observes recording
+ * configurations with the shell identity, and accepts PCM from LibrePods.
+ *
+ * This intentionally remains an ADB/shell UID implementation: it refuses UID 0 and
+ * verifies MODIFY_AUDIO_ROUTING before touching system audio policy.
+ */
+@Keep
+public final class MicRouterUserService extends IMicRouter.Stub {
+    private static final String TAG = "MicRouter";
+    private static final String MODIFY_AUDIO_ROUTING = "android.permission.MODIFY_AUDIO_ROUTING";
+
+    private static final int SAMPLE_RATE = 48_000;
+    private static final int TONE_HZ = 440;
+    private static final int FRAMES_PER_BUFFER = 960; // 20 ms at 48 kHz
+    private static final double PCM_FIXED_GAIN = 5.0;
+    private static final int PCM_PEAK_LIMIT = 31_129; // 95% of full scale
+    private static final int PCM_PRIME_CHUNKS = 6; // about 45 ms, like EarPort's PipeWire ring
+    private static final long PCM_QUEUE_POLL_MS = 5L;
+    private static final long PARTIAL_PCM_FLUSH_MS = 60L;
+    private static final double TWO_PI = Math.PI * 2.0;
+    private static final int TYPE_REMOTE_SUBMIX = 25; // AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+    private static final int ROLE_INPUT = 1;          // AudioDeviceAttributes.ROLE_INPUT
+
+    // MediaRecorder.AudioSource values. These are framework-stable Android source IDs.
+    private static final int SOURCE_DEFAULT = 0;
+    private static final int SOURCE_MIC = 1;
+    private static final int SOURCE_VOICE_UPLINK = 2;
+    private static final int SOURCE_VOICE_DOWNLINK = 3;
+    private static final int SOURCE_VOICE_CALL = 4;
+    private static final int SOURCE_CAMCORDER = 5;
+    private static final int SOURCE_VOICE_RECOGNITION = 6;
+    private static final int SOURCE_VOICE_COMMUNICATION = 7;
+    private static final int SOURCE_UNPROCESSED = 9;
+    private static final int SOURCE_VOICE_PERFORMANCE = 10;
+
+    private static final int[] COMMON_CAPTURE_SOURCES = new int[] {
+            SOURCE_DEFAULT, SOURCE_MIC, SOURCE_CAMCORDER, SOURCE_VOICE_RECOGNITION,
+            SOURCE_VOICE_COMMUNICATION, SOURCE_UNPROCESSED, SOURCE_VOICE_PERFORMANCE
+    };
+    private static final int[] TELEPHONY_CAPTURE_SOURCES = new int[] {
+            SOURCE_VOICE_UPLINK, SOURCE_VOICE_DOWNLINK, SOURCE_VOICE_CALL
+    };
+
+    private final Context context;
+    private final RemoteCallbackList<IMicRouterListener> listeners = new RemoteCallbackList<IMicRouterListener>() {
+        @Override
+        public void onCallbackDied(IMicRouterListener callback) {
+            super.onCallbackDied(callback);
+            // LibrePods was force-stopped/crashed: never leave the global microphone
+            // redirected to a silent virtual input. The normal stop path restores the
+            // previously selected capture devices and releases the policy.
+            if (getRegisteredCallbackCount() == 0 && autoRoutingEnabled) {
+                new Thread(() -> stopAutoRouting(), "MicRouter-LastClientDied").start();
+            }
+        }
+    };
+    private final ArrayBlockingQueue<short[]> pcmQueue = new ArrayBlockingQueue<>(24);
+    private final AtomicLong pcmChunksReceived = new AtomicLong();
+    private final AtomicLong pcmBytesReceived = new AtomicLong();
+    private final AtomicLong pcmChunksDropped = new AtomicLong();
+    private final AtomicLong framesWritten = new AtomicLong();
+    private final AtomicBoolean firstPcmAttemptLogged = new AtomicBoolean();
+    private final AtomicBoolean firstPcmTrackWriteLogged = new AtomicBoolean();
+    private final AtomicBoolean routeStartPending = new AtomicBoolean();
+
+    private AudioManager audioManager;
+    private Context audioContext;
+    private Object audioPolicy;
+    private Object audioMix;
+    private AudioTrack injector;
+    private Thread writerThread;
+    private volatile boolean running;
+    private volatile boolean autoRoutingEnabled;
+    private volatile String mode = "IDLE";
+    private volatile String lastError = "none";
+    private volatile String activeSources = "none";
+    private volatile String routeResults = "none";
+    private volatile String lastCaptureDetails = "no recording sessions";
+    private volatile int activeSessionCount;
+    private volatile int routedSessionCount;
+    private volatile int routeStartUnderruns;
+    private volatile int lastWriteResult;
+    private String mixRegistration;
+    private final Set<String> routeRepairAttempted = new HashSet<>();
+
+    private HandlerThread captureMonitorThread;
+    private Handler captureMonitorHandler;
+    private AudioManager.AudioRecordingCallback recordingCallback;
+
+    // Previous global capture-preset routing is restored when this service is stopped.
+    private final Map<Integer, List<Object>> previousCaptureDevices = new LinkedHashMap<>();
+    private final List<Integer> changedCaptureSources = new ArrayList<>();
+
+    // Stateful linear resampler: AirPods AAC-ELD is decoded as mono PCM16 at 64 kHz;
+    // the PixelOS Remote Submix profile in the user's dump is 48 kHz stereo.
+    private long inputFramesSeen;
+    private double nextOutputPosition;
+    private short previousInputSample;
+    private boolean hasPreviousInputSample;
+    private int currentInputRate = 64_000;
+    private int currentInputChannels = 1;
+
+    @Keep
+    public MicRouterUserService(Context context) {
+        this.context = context;
+        Log.i(TAG, "UserService created: pid=" + Process.myPid()
+                + " uid=" + Process.myUid()
+                + " package=" + (context == null ? "null" : context.getPackageName()));
+    }
+
+    @Keep
+    public MicRouterUserService() {
+        this.context = null;
+        Log.w(TAG, "UserService created without Context; Shizuku v13+ is required");
+    }
+
+    @Override
+    public synchronized String startTestTone(boolean allCommonSources) {
+        return withShellIdentity(() -> startTestToneInternal(allCommonSources));
+    }
+
+    private String startTestToneInternal(boolean allCommonSources) {
+        try {
+            stopInternal();
+            resetCounters();
+            prepareShellAudioContext();
+
+            int[] sources = allCommonSources ? allCaptureSources(true) : new int[] { SOURCE_MIC };
+            activeSources = describeSources(sources);
+            buildAndRegisterPolicy(sources);
+            createAndStartInjector();
+            configurePreferredCaptureDevices(sources);
+            requireMicRouteConfigured();
+
+            mode = "TEST_TONE";
+            running = true;
+            AudioTrack trackForThread = injector;
+            writerThread = new Thread(() -> writeToneLoop(trackForThread), "MicRouter-440Hz");
+            writerThread.setDaemon(true);
+            writerThread.start();
+            registerCaptureMonitor();
+
+            String result = "STARTED: 440 Hz test tone; UID=" + Process.myUid()
+                    + "; MODIFY_AUDIO_ROUTING=granted"
+                    + "; sources=" + activeSources
+                    + "; preferredRoutes=" + routeResults
+                    + "; AudioTrack state=" + injector.getState();
+            Log.i(TAG, result);
+            return result;
+        } catch (Throwable error) {
+            lastError = rootCause(error).toString();
+            Log.e(TAG, "startTestTone failed", error);
+            stopInternal();
+            return "FAILED: " + lastError + "\n" + getStatusInternal();
+        }
+    }
+
+    @Override
+    public synchronized String stopTestTone() {
+        return withShellIdentity(() -> {
+            stopInternal();
+            return "STOPPED. " + getStatusInternal();
+        });
+    }
+
+    @Override
+    public synchronized String startAutoRouting(boolean includeTelephonySources) {
+        return withShellIdentity(() -> startAutoRoutingInternal(includeTelephonySources));
+    }
+
+    private String startAutoRoutingInternal(boolean includeTelephonySources) {
+        if (listeners.getRegisteredCallbackCount() == 0) {
+            return "FAILED: no LibrePods PCM bridge client is registered. Enable system-wide mic from LibrePods; refusing to route apps to silence.";
+        }
+        try {
+            stopInternal();
+            resetCounters();
+            prepareShellAudioContext();
+
+            int[] sources = allCaptureSources(includeTelephonySources);
+            activeSources = describeSources(sources);
+            buildAndRegisterPolicy(sources);
+            createAndStartInjector();
+            configurePreferredCaptureDevices(sources);
+            requireMicRouteConfigured();
+
+            mode = "AUTO";
+            autoRoutingEnabled = true;
+            running = true;
+            AudioTrack trackForThread = injector;
+            writerThread = new Thread(() -> writeAutoLoop(trackForThread), "MicRouter-AutoPCM");
+            writerThread.setDaemon(true);
+            writerThread.start();
+
+            registerCaptureMonitor();
+            String result = "AUTO ROUTING STARTED; source presets=" + activeSources
+                    + "; preferredRoutes=" + routeResults
+                    + "; telephonySources=" + includeTelephonySources
+                    + "; monitor=registered; injector=primed-on-capture"
+                    + "; injectorState=" + injector.getState();
+            Log.i(TAG, result);
+            return result + "\n" + getStatusInternal();
+        } catch (Throwable error) {
+            lastError = rootCause(error).toString();
+            Log.e(TAG, "startAutoRouting failed", error);
+            stopInternal();
+            return "FAILED: " + lastError + "\n" + getStatusInternal();
+        }
+    }
+
+    @Override
+    public synchronized String stopAutoRouting() {
+        return withShellIdentity(() -> {
+            stopInternal();
+            return "AUTO ROUTING STOPPED; original capture-preset preferences restored.\n"
+                    + getStatusInternal();
+        });
+    }
+
+    @Override
+    public synchronized void registerListener(IMicRouterListener listener) {
+        if (listener == null) return;
+        listeners.register(listener);
+        try {
+            listener.onCaptureStateChanged(
+                    autoRoutingEnabled && routedSessionCount > 0,
+                    activeSessionCount,
+                    routedSessionCount,
+                    lastCaptureDetails
+            );
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not send initial listener state", error);
+        }
+    }
+
+    @Override
+    public synchronized void unregisterListener(IMicRouterListener listener) {
+        if (listener != null) listeners.unregister(listener);
+    }
+
+    @Override
+    public void writePcm(byte[] pcm, int sampleRate, int channels) {
+        // One-way Binder transaction: do no audio writes or Bluetooth work on this thread.
+        if (pcm != null && firstPcmAttemptLogged.compareAndSet(false, true)) {
+            Log.i(TAG, "First PCM Binder call: bytes=" + pcm.length + " rate=" + sampleRate
+                    + " channels=" + channels + " auto=" + autoRoutingEnabled
+                    + " routedSessions=" + routedSessionCount);
+        }
+        if (pcm == null || pcm.length < 2 || !autoRoutingEnabled || routedSessionCount <= 0) return;
+        if (sampleRate < 8_000 || sampleRate > 192_000 || channels < 1 || channels > 2) {
+            Log.w(TAG, "Rejecting unsupported PCM format: rate=" + sampleRate + " channels=" + channels);
+            return;
+        }
+        long receivedChunk = pcmChunksReceived.incrementAndGet();
+        if (receivedChunk == 1) Log.i(TAG, "Received first AirPods PCM chunk: " + pcm.length
+                + " bytes at " + sampleRate + " Hz, channels=" + channels);
+        pcmBytesReceived.addAndGet(pcm.length);
+        short[] output;
+        try {
+            synchronized (this) {
+                output = resampleAndExpand(pcm, sampleRate, channels);
+            }
+        } catch (Throwable error) {
+            lastError = "PCM conversion: " + rootCause(error);
+            Log.e(TAG, "PCM conversion failed", error);
+            return;
+        }
+        if (output == null || output.length == 0) return;
+        if (!pcmQueue.offer(output)) {
+            // Bound latency: discard the oldest queued audio rather than building a backlog.
+            pcmQueue.poll();
+            if (!pcmQueue.offer(output)) {
+                pcmChunksDropped.incrementAndGet();
+                return;
+            }
+            pcmChunksDropped.incrementAndGet();
+        }
+    }
+
+    @Override
+    public synchronized String getStatus() {
+        return withShellIdentity(this::getStatusInternal);
+    }
+
+    @Override
+    public void destroy() {
+        withShellIdentity(() -> {
+            Log.i(TAG, "Shizuku requested UserService destruction");
+            synchronized (this) {
+                stopInternal();
+            }
+            return "destroyed";
+        });
+        System.exit(0);
+    }
+
+    private interface ShellCall<T> { T run() throws Exception; }
+
+    private <T> T withShellIdentity(ShellCall<T> call) {
+        long token = Binder.clearCallingIdentity();
+        try {
+            return call.run();
+        } catch (RuntimeException error) {
+            throw error;
+        } catch (Exception error) {
+            throw new IllegalStateException(error);
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    private void prepareShellAudioContext() throws Exception {
+        if (context == null) {
+            throw new IllegalStateException("Shizuku did not supply a Context. Update Shizuku to v13+.");
+        }
+        if (Process.myUid() != 2000) {
+            throw new SecurityException("Expected Shizuku ADB shell UID 2000; got " + Process.myUid());
+        }
+        int permissionResult = context.checkPermission(MODIFY_AUDIO_ROUTING, Process.myPid(), Process.myUid());
+        if (permissionResult != PackageManager.PERMISSION_GRANTED) {
+            throw new SecurityException("UID 2000 lacks MODIFY_AUDIO_ROUTING on this ROM");
+        }
+        audioContext = createShellAudioContext();
+        audioManager = (AudioManager) audioContext.getSystemService(Context.AUDIO_SERVICE);
+        if (audioManager == null) throw new IllegalStateException("AudioManager unavailable");
+    }
+
+    private Context createShellAudioContext() throws Exception {
+        Context shellPackageContext = context.createPackageContext("com.android.shell", 0);
+        ApplicationInfo shellInfo = shellPackageContext.getApplicationInfo();
+        if (shellInfo.uid != Process.myUid()) {
+            throw new SecurityException("com.android.shell UID=" + shellInfo.uid
+                    + " does not match Shizuku process UID=" + Process.myUid());
+        }
+        final AttributionSource shellAttribution = new AttributionSource.Builder(Process.myUid())
+                .setPid(Process.myPid())
+                .setPackageName("com.android.shell")
+                .build();
+        Context shellContext = new ContextWrapper(shellPackageContext) {
+            @Override
+            public AttributionSource getAttributionSource() { return shellAttribution; }
+        };
+        AttributionSource actual = shellContext.getAttributionSource();
+        if (actual.getUid() != 2000 || !"com.android.shell".equals(actual.getPackageName())) {
+            throw new SecurityException("Invalid shell attribution: uid=" + actual.getUid()
+                    + " package=" + actual.getPackageName());
+        }
+        Log.i(TAG, "Shell audio attribution verified: uid=" + actual.getUid()
+                + " pid=" + actual.getPid() + " package=" + actual.getPackageName());
+        return shellContext;
+    }
+
+    private void buildAndRegisterPolicy(int[] captureSources) throws Exception {
+        Class<?> attributesClass = Class.forName("android.media.AudioAttributes");
+        Class<?> attributesBuilderClass = Class.forName("android.media.AudioAttributes$Builder");
+        Class<?> ruleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
+        Class<?> ruleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
+        Class<?> mixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix$Builder");
+        Class<?> mixClass = Class.forName("android.media.audiopolicy.AudioMix");
+        Class<?> policyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
+        Class<?> policyClass = Class.forName("android.media.audiopolicy.AudioPolicy");
+
+        Object ruleBuilder = ruleBuilderClass.getConstructor().newInstance();
+        int injectorRole = ruleClass.getField("MIX_ROLE_INJECTOR").getInt(null);
+        ruleBuilderClass.getMethod("setTargetMixRole", int.class).invoke(ruleBuilder, injectorRole);
+
+        Method setCapturePreset = attributesBuilderClass.getMethod("setCapturePreset", int.class);
+        Method buildAttributes = attributesBuilderClass.getMethod("build");
+        Method addRule = ruleBuilderClass.getMethod("addRule", attributesClass, int.class);
+        int matchCapturePreset = 2; // AudioMixingRule.RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET
+        for (int source : captureSources) {
+            Object attributesBuilder = attributesBuilderClass.getConstructor().newInstance();
+            setCapturePreset.invoke(attributesBuilder, source);
+            Object attributes = buildAttributes.invoke(attributesBuilder);
+            addRule.invoke(ruleBuilder, attributes, matchCapturePreset);
+        }
+        Object rule = ruleBuilderClass.getMethod("build").invoke(ruleBuilder);
+
+        AudioFormat format = new AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build();
+        Log.i(TAG, "AudioMix configuration: targetRole=MIX_ROLE_INJECTOR(" + injectorRole
+                + "); criteria=" + describeSources(captureSources)
+                + "; format=" + format.getSampleRate() + "Hz/channelMask="
+                + format.getChannelMask() + "/encoding=" + format.getEncoding()
+                + "; routeFlags=MIX_ROUTE_FLAG_LOOP_BACK(2)");
+        Object mixBuilder = mixBuilderClass.getConstructor(ruleClass).newInstance(rule);
+        mixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, format);
+        mixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, 2); // LOOP_BACK
+        audioMix = mixBuilderClass.getMethod("build").invoke(mixBuilder);
+
+        Object policyBuilder = policyBuilderClass.getConstructor(Context.class).newInstance(audioContext);
+        policyBuilderClass.getMethod("addMix", mixClass).invoke(policyBuilder, audioMix);
+        audioPolicy = policyBuilderClass.getMethod("build").invoke(policyBuilder);
+        int result = ((Number) AudioManager.class.getMethod("registerAudioPolicy", policyClass)
+                .invoke(audioManager, audioPolicy)).intValue();
+        if (result != 0) throw new IllegalStateException("registerAudioPolicy returned " + result);
+
+        Object policyStatus = policyClass.getMethod("getStatus").invoke(audioPolicy);
+        mixRegistration = (String) mixClass.getMethod("getRegistration").invoke(audioMix);
+        if (mixRegistration == null || mixRegistration.isEmpty()) {
+            throw new IllegalStateException("AudioMix registration address is empty");
+        }
+        Log.i(TAG, "AudioPolicy registered: result=" + result + " status=" + policyStatus
+                + " mix=" + mixRegistration + " sources=" + describeSources(captureSources));
+    }
+
+    /**
+     * Key difference from the previous prototype: in addition to registering matching
+     * recorder rules, explicitly set the system preferred input device for every capture
+     * preset. This uses AudioManager's hidden/System API guarded by MODIFY_AUDIO_ROUTING.
+     * It addresses the observed case where Recorder still opened BUILTIN_MIC despite a
+     * matching MIX_TYPE_RECORDERS policy being registered.
+     */
+    private void configurePreferredCaptureDevices(int[] sources) throws Exception {
+        AudioDeviceInfo remoteSubmix = findRemoteSubmixInput();
+        Class<?> attributesClass = Class.forName("android.media.AudioDeviceAttributes");
+        Object remoteSubmixAttributes;
+        if (remoteSubmix != null) {
+            Constructor<?> fromInfo = attributesClass.getConstructor(AudioDeviceInfo.class);
+            remoteSubmixAttributes = fromInfo.newInstance(remoteSubmix);
+            Log.i(TAG, "Found registered Remote Submix input: id=" + remoteSubmix.getId()
+                    + " address=" + remoteSubmix.getAddress()
+                    + " name=" + remoteSubmix.getProductName());
+        } else {
+            Constructor<?> byRoleTypeAddress = attributesClass.getConstructor(
+                    int.class, int.class, String.class);
+            remoteSubmixAttributes = byRoleTypeAddress.newInstance(
+                    ROLE_INPUT, TYPE_REMOTE_SUBMIX, mixRegistration);
+            Log.w(TAG, "Remote Submix input is not enumerated yet; using its registered type/address");
+        }
+
+        Method getPreferred = AudioManager.class.getMethod("getPreferredDevicesForCapturePreset", int.class);
+        Method setPreferred = AudioManager.class.getMethod(
+                "setPreferredDeviceForCapturePreset", int.class, attributesClass);
+        Method clearPreferred = AudioManager.class.getMethod("clearPreferredDevicesForCapturePreset", int.class);
+        previousCaptureDevices.clear();
+        changedCaptureSources.clear();
+        List<String> results = new ArrayList<>();
+        for (int source : sources) {
+            try {
+                @SuppressWarnings("unchecked")
+                List<Object> previous = (List<Object>) getPreferred.invoke(audioManager, source);
+                List<Object> safePrevious = new ArrayList<>();
+                if (previous != null) {
+                    Method getType = attributesClass.getMethod("getType");
+                    Method getAddress = attributesClass.getMethod("getAddress");
+                    for (Object oldDevice : previous) {
+                        int oldType = ((Number) getType.invoke(oldDevice)).intValue();
+                        String oldAddress = String.valueOf(getAddress.invoke(oldDevice));
+                        // A prior Router process may have died before it restored its random
+                        // policy-mix address. Do not restore an orphaned dynamic Remote Submix
+                        // preference when this service later shuts down.
+                        if (oldType == TYPE_REMOTE_SUBMIX && oldAddress.contains(":ap:")) {
+                            Log.w(TAG, "Ignoring stale Remote Submix preference from prior process: " + oldAddress);
+                            continue;
+                        }
+                        safePrevious.add(oldDevice);
+                    }
+                }
+                previousCaptureDevices.put(source, safePrevious);
+                boolean ok = Boolean.TRUE.equals(setPreferred.invoke(
+                        audioManager, source, remoteSubmixAttributes));
+                if (ok) {
+                    changedCaptureSources.add(source);
+                    results.add(sourceName(source) + "=RemoteSubmix");
+                } else {
+                    results.add(sourceName(source) + "=FAILED");
+                    Log.w(TAG, "setPreferredDeviceForCapturePreset returned false for " + sourceName(source));
+                }
+            } catch (Throwable error) {
+                results.add(sourceName(source) + "=ERROR:" + rootCause(error).getClass().getSimpleName());
+                Log.w(TAG, "Could not prefer Remote Submix for " + sourceName(source), error);
+            }
+        }
+        routeResults = String.join(",", results);
+        Log.i(TAG, "Capture-preset preferred-device setup: " + routeResults);
+    }
+
+    private AudioDeviceInfo findRemoteSubmixInput() {
+        AudioDeviceInfo[] devices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS);
+        for (AudioDeviceInfo device : devices) {
+            if (device.getType() == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+                    && mixRegistration.equals(device.getAddress())) {
+                return device;
+            }
+        }
+        // Some framework builds enumerate the dynamic remote-submix port only after the
+        // first AudioTrack has been started. Try again after a short route update delay.
+        try { Thread.sleep(100); } catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+        devices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS);
+        for (AudioDeviceInfo device : devices) {
+            if (device.getType() == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+                    && mixRegistration.equals(device.getAddress())) return device;
+        }
+        return null;
+    }
+
+    private void requireMicRouteConfigured() {
+        if (!changedCaptureSources.contains(SOURCE_MIC)) {
+            throw new IllegalStateException("Android did not accept Remote Submix as preferred MIC input. "
+                    + "Preferred routes: " + routeResults);
+        }
+    }
+
+    private void restorePreferredCaptureDevices() {
+        if (audioManager == null || previousCaptureDevices.isEmpty()) return;
+        try {
+            Class<?> attributesClass = Class.forName("android.media.AudioDeviceAttributes");
+            Method setPreferred = AudioManager.class.getMethod(
+                    "setPreferredDeviceForCapturePreset", int.class, attributesClass);
+            Method clearPreferred = AudioManager.class.getMethod(
+                    "clearPreferredDevicesForCapturePreset", int.class);
+            for (Integer source : changedCaptureSources) {
+                try {
+                    List<Object> previous = previousCaptureDevices.get(source);
+                    if (previous == null || previous.isEmpty()) {
+                        clearPreferred.invoke(audioManager, source);
+                    } else {
+                        setPreferred.invoke(audioManager, source, previous.get(0));
+                    }
+                } catch (Throwable error) {
+                    Log.w(TAG, "Could not restore previous preferred route for " + sourceName(source), error);
+                }
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not restore capture-preset routes", error);
+        }
+        previousCaptureDevices.clear();
+        changedCaptureSources.clear();
+    }
+
+    private void createAndStartInjector() throws Exception {
+        Class<?> mixClass = Class.forName("android.media.audiopolicy.AudioMix");
+        int virtualSourceUsage = AudioAttributes.class.getField("USAGE_VIRTUAL_SOURCE").getInt(null);
+        AudioAttributes.Builder attributesBuilder = new AudioAttributes.Builder().setUsage(virtualSourceUsage);
+        Method addTag = AudioAttributes.Builder.class.getMethod("addTag", String.class);
+        addTag.invoke(attributesBuilder, "addr=" + mixRegistration);
+        // VOICE_COMMUNICATION is a normal VoIP capture preset, not itself a call
+        // redirection request. Marking the injector this way for the common route
+        // sends ordinary MIC/Telegram recordings through Android's call-redirection
+        // path. Reserve the flag for telephony capture presets only.
+        boolean callRedirection = activeSources.contains("VOICE_CALL")
+                || activeSources.contains("VOICE_UPLINK")
+                || activeSources.contains("VOICE_DOWNLINK");
+        if (callRedirection) {
+            AudioAttributes.Builder.class.getMethod("setForCallRedirection").invoke(attributesBuilder);
+        }
+        AudioAttributes trackAttributes = attributesBuilder.build();
+        AudioFormat format = new AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build();
+        int minBufferBytes = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        if (minBufferBytes <= 0) throw new IllegalStateException("AudioTrack.getMinBufferSize=" + minBufferBytes);
+        injector = new AudioTrack.Builder()
+                .setContext(audioContext)
+                .setAudioAttributes(trackAttributes)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(Math.max(minBufferBytes, FRAMES_PER_BUFFER * 4))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        if (injector == null || injector.getState() != AudioTrack.STATE_INITIALIZED) {
+            throw new IllegalStateException("Context-attributed injector AudioTrack not initialized; state="
+                    + (injector == null ? "null" : injector.getState()));
+        }
+        injector.play();
+        Log.i(TAG, "Injector AudioTrack started: mix=" + mixRegistration
+                + " attribution=" + audioContext.getAttributionSource().getPackageName()
+                + " usage=USAGE_VIRTUAL_SOURCE tag=addr=" + mixRegistration
+                + " format=" + SAMPLE_RATE + "Hz/stereo/PCM16"
+                + " callRedirection=" + callRedirection + " bufferBytes=" + minBufferBytes);
+    }
+
+    private void registerCaptureMonitor() {
+        captureMonitorThread = new HandlerThread("MicRouter-RecordingMonitor");
+        captureMonitorThread.start();
+        captureMonitorHandler = new Handler(captureMonitorThread.getLooper());
+        recordingCallback = new AudioManager.AudioRecordingCallback() {
+            @Override
+            public void onRecordingConfigChanged(List<AudioRecordingConfiguration> configs) {
+                handleRecordingConfigurations(configs);
+            }
+        };
+        audioManager.registerAudioRecordingCallback(recordingCallback, captureMonitorHandler);
+        List<AudioRecordingConfiguration> active = audioManager.getActiveRecordingConfigurations();
+        handleRecordingConfigurations(active);
+        Log.i(TAG, "AudioRecordingCallback registered; initial sessions="
+                + (active == null ? 0 : active.size()));
+    }
+
+    private void handleRecordingConfigurations(List<AudioRecordingConfiguration> configs) {
+        if (!autoRoutingEnabled && !"TEST_TONE".equals(mode)) return;
+        List<AudioRecordingConfiguration> safeConfigs = configs == null
+                ? Collections.emptyList() : configs;
+        int active = safeConfigs.size();
+        int routed = 0;
+        List<String> descriptions = new ArrayList<>();
+        List<AudioRecordingConfiguration> telegramSessionsNeedingRepair = new ArrayList<>();
+        for (AudioRecordingConfiguration config : safeConfigs) {
+            int source = config.getClientAudioSource();
+            AudioDeviceInfo device = config.getAudioDevice();
+            String deviceText = device == null ? "unknown-device" : deviceName(device);
+            String packageName = getClientPackageName(config);
+            boolean matchesOurSubmix = device != null
+                    && device.getType() == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+                    && (mixRegistration == null || mixRegistration.equals(device.getAddress()));
+            if (matchesOurSubmix) routed++;
+            if (!matchesOurSubmix && SOURCE_MIC == source
+                    && "org.telegram.messenger".equals(packageName)) {
+                telegramSessionsNeedingRepair.add(config);
+            }
+            descriptions.add(packageName + ":" + sourceName(source) + "->" + deviceText
+                    + (config.isClientSilenced() ? "(silenced)" : ""));
+        }
+
+        int previousRouted = routedSessionCount;
+        int previousActive = activeSessionCount;
+        String previousDetails = lastCaptureDetails;
+        if (previousRouted == 0 && routed > 0) {
+            firstPcmTrackWriteLogged.set(false);
+            routeStartPending.set(true);
+            AudioTrack track = injector;
+            routeStartUnderruns = track == null ? 0 : track.getUnderrunCount();
+        } else if (previousRouted > 0 && routed == 0) {
+            AudioTrack track = injector;
+            int underruns = track == null ? routeStartUnderruns : track.getUnderrunCount();
+            Log.i(TAG, "Capture ended: AudioTrack underruns during route="
+                    + Math.max(0, underruns - routeStartUnderruns));
+        }
+        activeSessionCount = active;
+        routedSessionCount = routed;
+        lastCaptureDetails = descriptions.isEmpty() ? "no recording sessions" : String.join(" | ", descriptions);
+        if (safeConfigs.isEmpty()) routeRepairAttempted.clear();
+        if (routed == 0) {
+            pcmQueue.clear();
+            resetResampler();
+        }
+        Log.i(TAG, "Recording configurations: active=" + active + " routedToOurSubmix=" + routed
+                + " details=" + lastCaptureDetails);
+        if (previousRouted != routed || previousActive != active || !previousDetails.equals(lastCaptureDetails)) {
+            notifyCaptureState();
+        }
+        for (AudioRecordingConfiguration config : telegramSessionsNeedingRepair) {
+            if (!autoRoutingEnabled) continue;
+            String repairKey = "org.telegram.messenger:" + config.getClientAudioSessionId();
+            if (routeRepairAttempted.add(repairKey)) {
+                Log.w(TAG, "Telegram opened MIC on the built-in input; reapplying the Remote Submix "
+                        + "capture preference for active session " + repairKey);
+                Handler handler = captureMonitorHandler;
+                if (handler != null) handler.post(this::reapplyMicRouteForActiveTelegramSession);
+            }
+        }
+    }
+
+    /**
+     * Some app AudioRecord implementations pin the built-in mic when they open.
+     * Reapplying the system capture-preset role asks AudioPolicy to update routing
+     * for that already-active recorder, and the follow-up snapshot confirms the result.
+     */
+    private void reapplyMicRouteForActiveTelegramSession() {
+        Handler handler = captureMonitorHandler;
+        if (!autoRoutingEnabled || audioManager == null || handler == null) return;
+        try {
+            AudioDeviceInfo remoteSubmix = findRemoteSubmixInput();
+            Class<?> attributesClass = Class.forName("android.media.AudioDeviceAttributes");
+            Object attributes;
+            String deviceDescription;
+            if (remoteSubmix != null) {
+                attributes = attributesClass.getConstructor(AudioDeviceInfo.class).newInstance(remoteSubmix);
+                deviceDescription = deviceName(remoteSubmix);
+            } else {
+                // Android can temporarily omit the dynamic loopback input from
+                // getDevices() after another recorder opens. The policy mix and
+                // its stable registration address remain valid; use the same
+                // address-based AudioDeviceAttributes accepted during setup.
+                attributes = attributesClass.getConstructor(int.class, int.class, String.class)
+                        .newInstance(ROLE_INPUT, TYPE_REMOTE_SUBMIX, mixRegistration);
+                deviceDescription = "type=" + TYPE_REMOTE_SUBMIX + ",addr=" + mixRegistration
+                        + ",name=remote-submix (address fallback; input not enumerated)";
+            }
+            Method setPreferred = AudioManager.class.getMethod(
+                    "setPreferredDeviceForCapturePreset", int.class, attributesClass);
+            boolean accepted = Boolean.TRUE.equals(setPreferred.invoke(audioManager, SOURCE_MIC, attributes));
+            Log.i(TAG, "Reapplied MIC->RemoteSubmix for active Telegram recording: accepted=" + accepted
+                    + " device=" + deviceDescription);
+            handler.postDelayed(() -> {
+                if (autoRoutingEnabled && audioManager != null) {
+                    handleRecordingConfigurations(audioManager.getActiveRecordingConfigurations());
+                }
+            }, 150L);
+        } catch (Throwable error) {
+            Log.e(TAG, "Could not reapply Remote Submix to Telegram's active MIC recording", error);
+        }
+    }
+
+    private static String getClientPackageName(AudioRecordingConfiguration config) {
+        try {
+            Object value = config.getClass().getMethod("getClientPackageName").invoke(config);
+            if (value instanceof String && !((String) value).isEmpty()) return (String) value;
+        } catch (Throwable ignored) { }
+        return "uid-client";
+    }
+
+    private static String deviceName(AudioDeviceInfo device) {
+        return "type=" + device.getType() + ",addr=" + device.getAddress()
+                + ",name=" + device.getProductName();
+    }
+
+    private synchronized void notifyCaptureState() {
+        boolean routeActive = autoRoutingEnabled && routedSessionCount > 0;
+        int count = listeners.beginBroadcast();
+        try {
+            for (int i = 0; i < count; i++) {
+                try {
+                    listeners.getBroadcastItem(i).onCaptureStateChanged(
+                            routeActive, activeSessionCount, routedSessionCount, lastCaptureDetails);
+                } catch (Throwable error) {
+                    Log.w(TAG, "Capture-state listener callback failed", error);
+                }
+            }
+        } finally {
+            listeners.finishBroadcast();
+        }
+    }
+
+    private void writeToneLoop(AudioTrack track) {
+        short[] buffer = new short[FRAMES_PER_BUFFER * 2];
+        double phase = 0.0;
+        double step = TWO_PI * TONE_HZ / SAMPLE_RATE;
+        try {
+            while (running && "TEST_TONE".equals(mode)) {
+                for (int frame = 0; frame < FRAMES_PER_BUFFER; frame++) {
+                    short sample = (short) (Math.sin(phase) * 9000.0);
+                    phase += step;
+                    if (phase >= TWO_PI) phase -= TWO_PI;
+                    buffer[frame * 2] = sample;
+                    buffer[frame * 2 + 1] = sample;
+                }
+                writeTrack(track, buffer);
+            }
+        } catch (Throwable error) {
+            lastError = rootCause(error).toString();
+            Log.e(TAG, "Tone writer stopped", error);
+            running = false;
+        }
+    }
+
+    private void writeAutoLoop(AudioTrack track) {
+        // Decoder callbacks commonly arrive in bursts (about 4 AAC frames/30 ms).
+        // Prime about 45 ms before playback, then do not append silence to the
+        // RemoteSubmix while Telegram is recording.
+        short[] block = new short[FRAMES_PER_BUFFER * 2];
+        int blockSamples = 0;
+        long partialBlockStartedMs = 0L;
+        boolean primed = false;
+        try {
+            while (running && "AUTO".equals(mode)) {
+                if (routeStartPending.getAndSet(false)) {
+                    if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
+                    track.flush();
+                    blockSamples = 0;
+                    partialBlockStartedMs = 0L;
+                    primed = false;
+                }
+
+                if (routedSessionCount <= 0) {
+                    if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
+                    if (blockSamples > 0) {
+                        Arrays.fill(block, (short) 0);
+                        blockSamples = 0;
+                        partialBlockStartedMs = 0L;
+                    }
+                    primed = false;
+                    pcmQueue.poll(PCM_QUEUE_POLL_MS, TimeUnit.MILLISECONDS);
+                    continue;
+                }
+
+                if (!primed) {
+                    if (pcmQueue.size() < PCM_PRIME_CHUNKS) {
+                        SystemClock.sleep(PCM_QUEUE_POLL_MS);
+                        continue;
+                    }
+                    track.play();
+                    primed = true;
+                    Log.i(TAG, "Starting RemoteSubmix playback after PCM prebuffer: chunks=" + pcmQueue.size());
+                }
+
+                short[] chunk = pcmQueue.poll(PCM_QUEUE_POLL_MS, TimeUnit.MILLISECONDS);
+                if (chunk == null) {
+                    if (blockSamples > 0
+                            && SystemClock.uptimeMillis() - partialBlockStartedMs >= PARTIAL_PCM_FLUSH_MS) {
+                        // Flush the tail only after a longer packet gap.
+                        Arrays.fill(block, blockSamples, block.length, (short) 0);
+                        writeAutoBlock(track, block);
+                        blockSamples = 0;
+                        partialBlockStartedMs = 0L;
+                    }
+                    continue;
+                }
+
+                int sourceOffset = 0;
+                while (sourceOffset < chunk.length) {
+                    if (blockSamples == 0) partialBlockStartedMs = SystemClock.uptimeMillis();
+                    int count = Math.min(block.length - blockSamples, chunk.length - sourceOffset);
+                    System.arraycopy(chunk, sourceOffset, block, blockSamples, count);
+                    sourceOffset += count;
+                    blockSamples += count;
+                    if (blockSamples == block.length) {
+                        writeAutoBlock(track, block);
+                        blockSamples = 0;
+                        partialBlockStartedMs = 0L;
+                    }
+                }
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable error) {
+            lastError = rootCause(error).toString();
+            Log.e(TAG, "Auto PCM writer stopped", error);
+            running = false;
+        }
+    }
+
+    private void writeAutoBlock(AudioTrack track, short[] block) {
+        int inputPeak = 0;
+        for (short sample : block) inputPeak = Math.max(inputPeak, Math.abs((int) sample));
+        boolean firstBlock = firstPcmTrackWriteLogged.compareAndSet(false, true);
+        int outputPeak = 0;
+        for (int i = 0; i < block.length; i++) {
+            int value = (int) Math.round(block[i] * PCM_FIXED_GAIN);
+            value = Math.max(-PCM_PEAK_LIMIT, Math.min(PCM_PEAK_LIMIT, value));
+            block[i] = (short) value;
+            outputPeak = Math.max(outputPeak, Math.abs(value));
+        }
+        int written = writeTrack(track, block);
+        if (firstBlock) {
+            Log.i(TAG, "Writing AirPods PCM block into AudioTrack: inputPeak=" + (inputPeak / 32768f)
+                    + " fixedGain=" + PCM_FIXED_GAIN
+                    + " outputPeak=" + (outputPeak / 32768f) + " shortsWritten=" + written
+                    + " underruns=" + track.getUnderrunCount());
+        }
+    }
+
+    private int writeTrack(AudioTrack track, short[] samples) {
+        int offset = 0;
+        int zeroWrites = 0;
+        while (offset < samples.length && running) {
+            int written = track.write(samples, offset, samples.length - offset, AudioTrack.WRITE_BLOCKING);
+            lastWriteResult = written;
+            if (written < 0) throw new IllegalStateException("AudioTrack.write returned " + written);
+            if (written == 0) {
+                if (++zeroWrites > 20) throw new IllegalStateException("AudioTrack.write made no progress");
+                SystemClock.sleep(1);
+                continue;
+            }
+            zeroWrites = 0;
+            offset += written;
+            framesWritten.addAndGet(written / 2L);
+        }
+        return offset;
+    }
+
+    /** Converts PCM16 LE (normally mono 64 kHz) to interleaved stereo PCM16 48 kHz. */
+    private short[] resampleAndExpand(byte[] pcm, int sampleRate, int channels) {
+        int frameBytes = 2 * channels;
+        int frames = pcm.length / frameBytes;
+        if (frames <= 1) return new short[0];
+        if (sampleRate != currentInputRate || channels != currentInputChannels) {
+            resetResampler();
+            currentInputRate = sampleRate;
+            currentInputChannels = channels;
+        }
+        ByteBuffer input = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN);
+        short[] mono = new short[frames];
+        for (int i = 0; i < frames; i++) {
+            int left = input.getShort();
+            int sample = left;
+            if (channels == 2) sample = (left + input.getShort()) / 2;
+            mono[i] = (short) sample;
+        }
+
+        long chunkStart = inputFramesSeen;
+        long chunkEnd = chunkStart + frames;
+        double step = (double) sampleRate / SAMPLE_RATE;
+        short[] resampled = new short[(int) Math.ceil(frames * (double) SAMPLE_RATE / sampleRate) + 2];
+        int outputFrames = 0;
+        while (true) {
+            long leftIndex = (long) Math.floor(nextOutputPosition);
+            long rightIndex = leftIndex + 1;
+            if (rightIndex >= chunkEnd) break;
+            short left = sampleAt(leftIndex, chunkStart, mono);
+            short right = sampleAt(rightIndex, chunkStart, mono);
+            double fraction = nextOutputPosition - leftIndex;
+            int value = (int) Math.round(left + (right - left) * fraction);
+            short sample = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, value));
+            if (outputFrames >= resampled.length) {
+                resampled = Arrays.copyOf(resampled, resampled.length * 2);
+            }
+            resampled[outputFrames++] = sample;
+            nextOutputPosition += step;
+        }
+        previousInputSample = mono[frames - 1];
+        hasPreviousInputSample = true;
+        inputFramesSeen = chunkEnd;
+        short[] stereo = new short[outputFrames * 2];
+        for (int i = 0; i < outputFrames; i++) {
+            short sample = resampled[i];
+            stereo[i * 2] = sample;
+            stereo[i * 2 + 1] = sample;
+        }
+        return stereo;
+    }
+
+    private short sampleAt(long absoluteIndex, long chunkStart, short[] chunk) {
+        if (absoluteIndex < chunkStart) {
+            if (absoluteIndex == chunkStart - 1 && hasPreviousInputSample) return previousInputSample;
+            return chunk[0];
+        }
+        int local = (int) (absoluteIndex - chunkStart);
+        return chunk[Math.max(0, Math.min(chunk.length - 1, local))];
+    }
+
+    private void resetResampler() {
+        inputFramesSeen = 0;
+        nextOutputPosition = 0.0;
+        previousInputSample = 0;
+        hasPreviousInputSample = false;
+        currentInputRate = 64_000;
+        currentInputChannels = 1;
+    }
+
+    private void stopCaptureMonitor() {
+        if (audioManager != null && recordingCallback != null) {
+            try { audioManager.unregisterAudioRecordingCallback(recordingCallback); }
+            catch (Throwable error) { Log.w(TAG, "unregisterAudioRecordingCallback failed", error); }
+        }
+        recordingCallback = null;
+        if (captureMonitorThread != null) {
+            captureMonitorThread.quitSafely();
+            try { captureMonitorThread.join(500); }
+            catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+        }
+        captureMonitorThread = null;
+        captureMonitorHandler = null;
+        activeSessionCount = 0;
+        routedSessionCount = 0;
+        lastCaptureDetails = "no recording sessions";
+        pcmQueue.clear();
+        resetResampler();
+    }
+
+    private void stopInternal() {
+        if ("AUTO".equals(mode)) {
+            Log.i(TAG, "AUTO PCM totals: chunks=" + pcmChunksReceived.get()
+                    + " bytes=" + pcmBytesReceived.get() + " framesWritten=" + framesWritten.get());
+        }
+        autoRoutingEnabled = false;
+        notifyCaptureState();
+        stopCaptureMonitor();
+        running = false;
+        AudioTrack track = injector;
+        Thread thread = writerThread;
+        if (track != null) {
+            try { if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.stop(); }
+            catch (Throwable error) { Log.w(TAG, "AudioTrack stop failed", error); }
+        }
+        if (thread != null && thread != Thread.currentThread()) {
+            try { thread.join(700); }
+            catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+        }
+        if (track != null) {
+            try { track.release(); } catch (Throwable error) { Log.w(TAG, "AudioTrack release failed", error); }
+        }
+        injector = null;
+        writerThread = null;
+        restorePreferredCaptureDevices();
+
+        if (audioPolicy != null && audioManager != null) {
+            try {
+                Class<?> policyClass = Class.forName("android.media.audiopolicy.AudioPolicy");
+                try {
+                    AudioManager.class.getMethod("unregisterAudioPolicy", policyClass)
+                            .invoke(audioManager, audioPolicy);
+                } catch (NoSuchMethodException oldApi) {
+                    AudioManager.class.getMethod("unregisterAudioPolicyAsync", policyClass)
+                            .invoke(audioManager, audioPolicy);
+                }
+            } catch (Throwable error) {
+                Log.w(TAG, "AudioPolicy unregister failed", error);
+                if (lastError == null || "none".equals(lastError)) lastError = "unregister: " + rootCause(error);
+            }
+        }
+        audioPolicy = null;
+        audioMix = null;
+        audioManager = null;
+        audioContext = null;
+        mixRegistration = null;
+        mode = "IDLE";
+        activeSources = "none";
+        routeResults = "none";
+    }
+
+    private String getStatusInternal() {
+        int uid = Process.myUid();
+        String permission = "unknown";
+        if (context != null) {
+            int granted = context.checkPermission(MODIFY_AUDIO_ROUTING, Process.myPid(), uid);
+            permission = granted == PackageManager.PERMISSION_GRANTED ? "granted" : "denied";
+        }
+        String trackState = injector == null ? "none" : String.valueOf(injector.getState());
+        String audioPackage = audioContext == null ? "none" : audioContext.getPackageName();
+        return "uid=" + uid
+                + "; pid=" + Process.myPid()
+                + "; MODIFY_AUDIO_ROUTING=" + permission
+                + "; audioAttributionPackage=" + audioPackage
+                + "; policyRegistered=" + (audioPolicy != null)
+                + "; injectorState=" + trackState
+                + "; mode=" + mode
+                + "; autoRoutingEnabled=" + autoRoutingEnabled
+                + "; sources=" + activeSources
+                + "; preferredRoutes=" + routeResults
+                + "; activeSessions=" + activeSessionCount
+                + "; routedSessions=" + routedSessionCount
+                + "; captureDetails=" + lastCaptureDetails
+                + "; framesWritten=" + framesWritten.get()
+                + "; pcmChunksReceived=" + pcmChunksReceived.get()
+                + "; pcmBytesReceived=" + pcmBytesReceived.get()
+                + "; pcmChunksDropped=" + pcmChunksDropped.get()
+                + "; lastWriteResult=" + lastWriteResult
+                + "; lastError=" + lastError;
+    }
+
+    private void resetCounters() {
+        framesWritten.set(0);
+        pcmChunksReceived.set(0);
+        pcmBytesReceived.set(0);
+        pcmChunksDropped.set(0);
+        lastWriteResult = 0;
+        lastError = "none";
+    }
+
+    private static int[] allCaptureSources(boolean telephony) {
+        if (!telephony) return Arrays.copyOf(COMMON_CAPTURE_SOURCES, COMMON_CAPTURE_SOURCES.length);
+        int[] all = Arrays.copyOf(COMMON_CAPTURE_SOURCES,
+                COMMON_CAPTURE_SOURCES.length + TELEPHONY_CAPTURE_SOURCES.length);
+        System.arraycopy(TELEPHONY_CAPTURE_SOURCES, 0, all,
+                COMMON_CAPTURE_SOURCES.length, TELEPHONY_CAPTURE_SOURCES.length);
+        return all;
+    }
+
+    private static String describeSources(int[] sources) {
+        StringBuilder builder = new StringBuilder();
+        for (int source : sources) {
+            if (builder.length() > 0) builder.append(',');
+            builder.append(sourceName(source));
+        }
+        return builder.toString();
+    }
+
+    private static String sourceName(int source) {
+        switch (source) {
+            case SOURCE_DEFAULT: return "DEFAULT";
+            case SOURCE_MIC: return "MIC";
+            case SOURCE_VOICE_UPLINK: return "VOICE_UPLINK";
+            case SOURCE_VOICE_DOWNLINK: return "VOICE_DOWNLINK";
+            case SOURCE_VOICE_CALL: return "VOICE_CALL";
+            case SOURCE_CAMCORDER: return "CAMCORDER";
+            case SOURCE_VOICE_RECOGNITION: return "VOICE_RECOGNITION";
+            case SOURCE_VOICE_COMMUNICATION: return "VOICE_COMMUNICATION";
+            case SOURCE_UNPROCESSED: return "UNPROCESSED";
+            case SOURCE_VOICE_PERFORMANCE: return "VOICE_PERFORMANCE";
+            default: return String.format(Locale.ROOT, "source-%d", source);
+        }
+    }
+
+    private static Throwable rootCause(Throwable error) {
+        Throwable current = error;
+        while (current.getCause() != null && current.getCause() != current) current = current.getCause();
+        return current;
+    }
+}

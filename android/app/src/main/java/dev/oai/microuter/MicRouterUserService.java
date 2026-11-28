@@ -181,6 +181,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
             writerThread = new Thread(() -> writeToneLoop(trackForThread), "MicRouter-440Hz");
             writerThread.setDaemon(true);
             writerThread.start();
+            registerCaptureMonitor();
 
             String result = "STARTED: 440 Hz test tone; UID=" + Process.myUid()
                     + "; MODIFY_AUDIO_ROUTING=granted"
@@ -423,6 +424,11 @@ public final class MicRouterUserService extends IMicRouter.Stub {
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .build();
+        Log.i(TAG, "AudioMix configuration: targetRole=MIX_ROLE_INJECTOR(" + injectorRole
+                + "); criteria=" + describeSources(captureSources)
+                + "; format=" + format.getSampleRate() + "Hz/channelMask="
+                + format.getChannelMask() + "/encoding=" + format.getEncoding()
+                + "; routeFlags=MIX_ROUTE_FLAG_LOOP_BACK(2)");
         Object mixBuilder = mixBuilderClass.getConstructor(ruleClass).newInstance(rule);
         mixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, format);
         mixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, 2); // LOOP_BACK
@@ -608,6 +614,8 @@ public final class MicRouterUserService extends IMicRouter.Stub {
         injector.play();
         Log.i(TAG, "Injector AudioTrack started: mix=" + mixRegistration
                 + " attribution=" + audioContext.getAttributionSource().getPackageName()
+                + " usage=USAGE_VIRTUAL_SOURCE tag=addr=" + mixRegistration
+                + " format=" + SAMPLE_RATE + "Hz/stereo/PCM16"
                 + " callRedirection=" + callRedirection + " bufferBytes=" + minBufferBytes);
     }
 
@@ -629,7 +637,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
     }
 
     private void handleRecordingConfigurations(List<AudioRecordingConfiguration> configs) {
-        if (!autoRoutingEnabled) return;
+        if (!autoRoutingEnabled && !"TEST_TONE".equals(mode)) return;
         List<AudioRecordingConfiguration> safeConfigs = configs == null
                 ? Collections.emptyList() : configs;
         int active = safeConfigs.size();
@@ -681,6 +689,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
             notifyCaptureState();
         }
         for (AudioRecordingConfiguration config : telegramSessionsNeedingRepair) {
+            if (!autoRoutingEnabled) continue;
             String repairKey = "org.telegram.messenger:" + config.getClientAudioSessionId();
             if (routeRepairAttempted.add(repairKey)) {
                 Log.w(TAG, "Telegram opened MIC on the built-in input; reapplying the Remote Submix "
