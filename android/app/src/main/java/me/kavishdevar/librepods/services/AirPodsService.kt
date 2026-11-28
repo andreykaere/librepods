@@ -141,7 +141,7 @@ import kotlin.time.Duration.Companion.milliseconds
 private const val TAG = "AirPodsService"
 private const val HI_RES_MIC_STOP_DRAIN_MS = 250L
 private const val A2DP_SUSPEND_DURATION_MS = 500L
-private const val A2DP_RESUME_SETTLE_MS = 300L
+private const val A2DP_RESUME_SETTLE_MS = 100L
 private const val A2DP_OUTPUT_PROBE_DELAY_MS = 150L
 private const val A2DP_OUTPUT_PROBE_ATTEMPTS = 4
 private const val A2DP_SUSPENDED_TRUE = "A2dpSuspended=true"
@@ -179,6 +179,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private var hiResMicStopPending = false
     @Volatile
     private var hiResMicWasStarted = false
+    private var systemWideRouterClient: ShizukuMicRouterClient? = null
+    @Volatile private var systemWideCaptureRequested = false
+    private val _systemWideMicEnabled = MutableStateFlow(false)
+    val systemWideMicEnabled: StateFlow<Boolean> = _systemWideMicEnabled
+    private val _systemWideMicStatus = MutableStateFlow("System-wide microphone routing is off")
+    val systemWideMicStatus: StateFlow<String> = _systemWideMicStatus
+    private val systemWideCaptureHandler = Handler(Looper.getMainLooper())
     lateinit var attManager: ATTManagerv2
     var airpodsInstance: AirPodsInstance? = null
     var cameraActive = false
@@ -241,16 +248,100 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private lateinit var config: ServiceConfig
 
     fun startHiResRecording(): Boolean {
+        if (_systemWideMicEnabled.value) return false
         return startHiResMicCapture(File(cacheDir, "AirPods-${System.currentTimeMillis()}.wav"), null)
     }
 
     fun startHiResVoipMic(onPcm: (ByteArray) -> Unit): Boolean {
-        return startHiResMicCapture(null, onPcm)
+        if (_systemWideMicEnabled.value) return false
+        return startHiResMicCapture(null, { pcm, _ -> onPcm(pcm) })
     }
 
     fun stopHiResVoipMic() = stopHiResRecording()
 
-    private fun startHiResMicCapture(output: File?, pcmSink: ((ByteArray) -> Unit)?): Boolean {
+    fun setSystemWideMicEnabled(enabled: Boolean) {
+        if (enabled == _systemWideMicEnabled.value && (enabled == (systemWideRouterClient != null))) return
+        if (!enabled) {
+            _systemWideMicEnabled.value = false
+            sharedPreferences.edit { putBoolean(PREF_SYSTEM_WIDE_MIC, false) }
+            systemWideCaptureRequested = false
+            val client = systemWideRouterClient
+            systemWideRouterClient = null
+            client?.stop()
+            if (hiResMicRecorder != null) stopHiResRecording()
+            _systemWideMicStatus.value = "System-wide microphone routing is off"
+            return
+        }
+
+        _systemWideMicEnabled.value = true
+        sharedPreferences.edit { putBoolean(PREF_SYSTEM_WIDE_MIC, true) }
+        if (config.bleOnlyMode || BluetoothConnectionManager.aacpSocket?.isConnected != true) {
+            _systemWideMicStatus.value = "System-wide microphone is enabled; waiting for AirPods Bluetooth connection."
+            return
+        }
+        if (systemWideRouterClient != null) return
+        if (_hiResRecordingState.value.recording) {
+            _systemWideMicStatus.value = "Stop the current hi-res recording before enabling system-wide routing."
+            _systemWideMicEnabled.value = false
+            sharedPreferences.edit { putBoolean(PREF_SYSTEM_WIDE_MIC, false) }
+            return
+        }
+
+        _systemWideMicStatus.value = "Connecting to Shizuku Mic Router…"
+        systemWideRouterClient = ShizukuMicRouterClient(
+            context = this,
+            includeTelephonySources = false,
+            onRouterCaptureStateChanged = { active, sessions, routed, details ->
+                systemWideCaptureHandler.post {
+                    if (systemWideRouterClient == null) return@post
+                    systemWideCaptureRequested = active
+                    _systemWideMicStatus.value = if (active) {
+                        "AirPods microphone active · $routed of $sessions recording sessions routed"
+                    } else {
+                        "Waiting for an app to use its microphone · $details"
+                    }
+                    reconcileSystemWideMicCapture()
+                }
+            },
+            onStatus = { status ->
+                systemWideCaptureHandler.post {
+                    if (systemWideRouterClient != null) _systemWideMicStatus.value = status
+                }
+            }
+        ).also { it.connect() }
+    }
+
+    private fun reconcileSystemWideMicCapture() {
+        if (systemWideCaptureRequested) {
+            if (hiResMicRecorder == null && !hiResMicStopPending) {
+                // The global AACP capture path suspends AirPods media playback, so
+                // explicitly resume A2DP once the proprietary mic stream has drained.
+                startHiResMicCapture(
+                    null,
+                    { pcm, sampleRate -> systemWideRouterClient?.writePcm(pcm, sampleRate) },
+                    restartA2dpAfterStop = true
+                )
+            }
+        } else if (hiResMicRecorder != null && !hiResMicStopPending) {
+            stopHiResRecording()
+        }
+    }
+
+    private fun pauseSystemWideRoutingForDisconnect() {
+        systemWideCaptureRequested = false
+        val client = systemWideRouterClient
+        systemWideRouterClient = null
+        client?.stop()
+        _systemWideMicStatus.value = if (_systemWideMicEnabled.value) {
+            "System-wide microphone is enabled; waiting for AirPods Bluetooth connection."
+        } else "System-wide microphone routing is off"
+    }
+
+    private fun startHiResMicCapture(
+        output: File?,
+        pcmSink: ((ByteArray, Int) -> Unit)?,
+        restartA2dpAfterStop: Boolean = true
+    ): Boolean {
         if (hiResMicRecorder != null || hiResMicStopPending) return false
         val socket = BluetoothConnectionManager.aacpSocket
         if (config.bleOnlyMode || socket?.isConnected != true) {
@@ -262,7 +353,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             output,
             onStopped = { result ->
             val wasRecording = _hiResRecordingState.value.recording
-            val restoreStereoPlayback = hiResMicWasStarted
+            val restoreStereoPlayback = hiResMicWasStarted && restartA2dpAfterStop
             aacpManager.audioPacketListener = null
             if (wasRecording && BluetoothConnectionManager.aacpSocket?.isConnected == true) {
                 // The decoder can fail while capture is active. Make sure the AirPods
@@ -285,19 +376,31 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 },
                 onFailure = { HiResRecordingState(message = "Recording failed: ${it.localizedMessage ?: "AAC-ELD decoding is unavailable on this device."}") }
             )
+            if (result.isFailure && _systemWideMicEnabled.value && systemWideCaptureRequested) {
+                val failureMessage = result.exceptionOrNull()?.localizedMessage
+                    ?: "AAC-ELD decoding failed."
+                systemWideCaptureHandler.post {
+                    if (_systemWideMicEnabled.value) {
+                        setSystemWideMicEnabled(false)
+                        _systemWideMicStatus.value = "System-wide microphone stopped: $failureMessage"
+                    }
+                }
+            }
             if (restoreStereoPlayback) {
                 restoreBluetoothStereoOutput {
                     hiResMicStopPending = false
+                    reconcileSystemWideMicCapture()
                 }
             } else {
                 hiResMicStopPending = false
+                reconcileSystemWideMicCapture()
             }
             },
             onLevel = { level ->
                 val current = _hiResRecordingState.value
                 if (current.recording) _hiResRecordingState.value = current.copy(level = level)
             },
-            onPcm = pcmSink ?: {}
+            onPcm = pcmSink ?: { _, _ -> }
         )
         hiResMicRecorder = recorder
         aacpManager.audioPacketListener = recorder::offerSdu
@@ -348,7 +451,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private fun restoreBluetoothStereoOutput(onComplete: () -> Unit) {
         CoroutineScope(Dispatchers.IO).launch {
             var audioManager: AudioManager? = null
-            var suspendWasRequested = false
             try {
                 audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
@@ -384,20 +486,20 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 // Android's AudioDeviceBroker forwards this standard parameter to
                 // the audio HAL; on the Pixel 7 platform (GS201), the A2DP policy
                 // configuration is part of the device build.
-                suspendWasRequested = true
                 audioManager.setParameters(A2DP_SUSPENDED_TRUE)
                 delay(A2DP_SUSPEND_DURATION_MS)
             } catch (t: Throwable) {
                 Log.w(TAG, "A2DP suspend stage failed during hi-res mic recovery", t)
             } finally {
-                if (suspendWasRequested) {
-                    try {
-                        audioManager?.setParameters(A2DP_SUSPENDED_FALSE)
-                        Log.i(TAG, "A2DP resume requested; waiting for route to settle")
-                        delay(A2DP_RESUME_SETTLE_MS)
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "Could not resume A2DP output after hi-res mic capture", t)
-                    }
+                try {
+                    // Always clear the HAL suspend flag. The A2DP output may have
+                    // disappeared during AACP shutdown, in which case the probe
+                    // returns early before requesting suspend in this cycle.
+                    audioManager?.setParameters(A2DP_SUSPENDED_FALSE)
+                    Log.i(TAG, "A2DP resume requested; waiting briefly for route to settle")
+                    delay(A2DP_RESUME_SETTLE_MS)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Could not resume A2DP output after hi-res mic capture", t)
                 }
                 // Do not allow another hi-res capture to start until the sink has
                 // had time to reopen after the resume request.
@@ -458,6 +560,8 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     lateinit var bleManager: BLEManager
 
     companion object {
+        private const val PREF_SYSTEM_WIDE_MIC = "system_wide_airpods_microphone"
+
         init {
             System.loadLibrary("bluetooth_socket")
         }
@@ -643,6 +747,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
         ServiceManager.setService(this)
         startForegroundNotification()
+        if (sharedPreferences.getBoolean(PREF_SYSTEM_WIDE_MIC, false)) {
+            systemWideCaptureHandler.post { setSystemWideMicEnabled(true) }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             initGestureDetector()
         } else {
@@ -919,6 +1026,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     popupShown = false
                     updateNotificationContent(false)
                     stopHiResRecording()
+                    pauseSystemWideRoutingForDisconnect()
                     aacpManager.disconnected()
                     BluetoothConnectionManager.aacpSocket = null
                     BluetoothConnectionManager.attSocket = null
@@ -3053,6 +3161,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                             }
                         }
                         sendBroadcast(Intent(AirPodsNotifications.AIRPODS_L2CAP_CONNECTED))
+                        if (_systemWideMicEnabled.value) {
+                            systemWideCaptureHandler.post { setSystemWideMicEnabled(true) }
+                        }
                     } catch (e: Exception) {
 //                        sharedPreferences.edit { putBoolean("connection_successful", false) }
                         Log.d(
@@ -3464,6 +3575,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     @SuppressLint("MissingPermission")
     override fun onDestroy() {
+        systemWideCaptureRequested = false
+        systemWideRouterClient?.stop()
+        systemWideRouterClient = null
+        _systemWideMicEnabled.value = false
         stopHiResRecording()
         clearPacketLogs()
         Log.d(TAG, "Service stopped is being destroyed for some reason!")

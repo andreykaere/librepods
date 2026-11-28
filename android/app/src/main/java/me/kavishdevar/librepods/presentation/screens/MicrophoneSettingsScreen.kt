@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -25,6 +26,7 @@ import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.bluetooth.AACPManager
 import me.kavishdevar.librepods.presentation.components.StyledList
 import me.kavishdevar.librepods.presentation.components.StyledListItem
+import me.kavishdevar.librepods.presentation.components.StyledToggle
 import me.kavishdevar.librepods.presentation.theme.DesignSystem
 import me.kavishdevar.librepods.presentation.theme.LocalDesignSystem
 import me.kavishdevar.librepods.presentation.viewmodel.AirPodsViewModel
@@ -34,6 +36,8 @@ fun MicrophoneSettingsRoute(
     viewModel: AirPodsViewModel
 ) {
     val state by viewModel.uiState.collectAsState()
+    val systemWideMicEnabled by viewModel.systemWideMicEnabled.collectAsState()
+    val systemWideMicStatus by viewModel.systemWideMicStatus.collectAsState()
 
     val m3eEnabled = LocalDesignSystem.current == DesignSystem.Material
     val topPadding = if (m3eEnabled) 0.dp else WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 84.dp
@@ -52,7 +56,10 @@ fun MicrophoneSettingsRoute(
             bottomPadding = bottomPadding,
             onMicrophoneSettingsChanged = {
                 viewModel.setControlCommandInt(id, it)
-            }
+            },
+            systemWideMicEnabled = systemWideMicEnabled,
+            systemWideMicStatus = systemWideMicStatus,
+            onSystemWideMicEnabledChanged = viewModel::setSystemWideMicEnabled
         )
     }
 }
@@ -62,7 +69,10 @@ fun MicrophoneSettingsScreen(
     selectedMode: Int,
     topPadding: Dp = 16.dp,
     bottomPadding: Dp = 16.dp,
-    onMicrophoneSettingsChanged: (Int) -> Unit
+    onMicrophoneSettingsChanged: (Int) -> Unit,
+    systemWideMicEnabled: Boolean = false,
+    systemWideMicStatus: String = "",
+    onSystemWideMicEnabledChanged: (Boolean) -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
 
@@ -93,6 +103,21 @@ fun MicrophoneSettingsScreen(
                 name = stringResource(R.string.microphone_always_left),
                 selected = selectedMode == 2,
                 onClick = { onMicrophoneSettingsChanged(2) }
+            )
+        }
+
+        StyledToggle(
+            label = "System-wide AirPods microphone",
+            description = "Route supported apps through Shizuku Mic Router. The AirPods mic starts only while an app is using a routed microphone.",
+            checked = systemWideMicEnabled,
+            onCheckedChange = onSystemWideMicEnabledChanged
+        )
+        if (systemWideMicStatus.isNotBlank()) {
+            Text(
+                text = systemWideMicStatus,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp)
             )
         }
 

@@ -12,19 +12,27 @@ import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /** Decodes AirPods' AACP 0x58 AAC-ELD uplink and stores it as a mono PCM WAV. */
 class HiResMicRecorder(
     private val outputFile: File?,
     private val onStopped: (Result<File?>) -> Unit,
     private val onLevel: (Float) -> Unit = {},
-    private val onPcm: (ByteArray) -> Unit = {}
+    private val onPcm: (ByteArray, Int) -> Unit = { _, _ -> }
 ) {
     private val running = AtomicBoolean(true)
     private val sdus = ArrayBlockingQueue<ByteArray>(128)
+    private val receivedSdus = AtomicLong()
+    private val maximumDecodedPeak = AtomicInteger()
+    @Volatile private var decodedSampleRate = SAMPLE_RATE
+    private var decodedOutputReported = false
     private val worker = Thread(::decodeLoop, "librepods-hires-mic").apply { start() }
 
     fun offerSdu(sdu: ByteArray) {
+        val count = receivedSdus.incrementAndGet()
+        if (count == 1L) Log.i(TAG, "Received first AirPods AAC-ELD SDU (${sdu.size} bytes)")
         if (running.get() && !sdus.offer(sdu.copyOf())) {
             Log.w(TAG, "Dropping hi-res microphone SDU because decoder is behind")
         }
@@ -60,15 +68,28 @@ class HiResMicRecorder(
                 if (sdu === STOP) endOfInput = true
                 if (sdu != null && sdu !== STOP) {
                     for (au in demuxType58(sdu)) {
-                        val inputIndex = decoder.dequeueInputBuffer(TIMEOUT_US)
-                        if (inputIndex >= 0) {
-                            val input = decoder.getInputBuffer(inputIndex)!!
-                            input.clear()
-                            if (au.size > input.remaining()) error("AAC-ELD frame exceeds decoder input buffer")
-                            input.put(au)
-                            decoder.queueInputBuffer(inputIndex, 0, au.size, inputPtsUs, 0)
-                            inputPtsUs += FRAME_DURATION_US
+                        var inputIndex = decoder.dequeueInputBuffer(TIMEOUT_US)
+                        var retries = 0
+                        while (inputIndex < 0 && retries < INPUT_BUFFER_RETRIES) {
+                            // Do not silently skip an AAC-ELD access unit when the
+                            // codec is temporarily back-pressured. Drain pending PCM,
+                            // then retry the same frame before advancing the stream.
+                            val pending = drainOutput(decoder, info, wav, outputFile, false)
+                            wav = pending.first
+                            decodedBytes += pending.second
+                            retries++
+                            inputIndex = decoder.dequeueInputBuffer(TIMEOUT_US)
                         }
+                        if (inputIndex < 0) {
+                            error("AAC-ELD decoder did not release an input buffer after $retries retries")
+                        }
+                        if (retries > 0) Log.w(TAG, "AAC-ELD decoder back-pressured; queued frame after $retries retries")
+                        val input = decoder.getInputBuffer(inputIndex)!!
+                        input.clear()
+                        if (au.size > input.remaining()) error("AAC-ELD frame exceeds decoder input buffer")
+                        input.put(au)
+                        decoder.queueInputBuffer(inputIndex, 0, au.size, inputPtsUs, 0)
+                        inputPtsUs += FRAME_DURATION_US
                         val drained = drainOutput(decoder, info, wav, outputFile, false)
                         wav = drained.first
                         decodedBytes += drained.second
@@ -99,6 +120,8 @@ class HiResMicRecorder(
                 outputFile?.delete()
                 failure = IllegalStateException("AirPods did not provide decodable audio")
             }
+            Log.i(TAG, "Capture ended: SDUs=${receivedSdus.get()}, decodedPcmBytes=$decodedBytes, " +
+                "maxPeak=${maximumDecodedPeak.get() / 32768f}")
             onStopped(if (failure == null) Result.success(outputFile) else Result.failure(failure!!))
         }
     }
@@ -121,23 +144,33 @@ class HiResMicRecorder(
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val outputFormat = decoder.outputFormat
                     val channels = outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    val sampleRate = if (outputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    } else SAMPLE_RATE
                     val encoding = if (outputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) outputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING) else android.media.AudioFormat.ENCODING_PCM_16BIT
                     check(encoding == android.media.AudioFormat.ENCODING_PCM_16BIT) { "Unsupported decoded PCM format: $encoding" }
                     check(channels == CHANNELS) { "Expected mono decoded audio, got $channels channels" }
-                    // The AirPods AAC-ELD stream is clocked at 64 kHz. Android codec
-                    // implementations may report their internal/output rate differently;
-                    // the rewrite recorder also keeps the WAV timeline at 64 kHz.
-                    if (file != null) writer = writer ?: WavWriter(file, SAMPLE_RATE, channels)
+                    check(sampleRate in 8_000..192_000) { "Invalid decoded sample rate: $sampleRate" }
+                    decodedSampleRate = sampleRate
+                    Log.i(TAG, "AAC-ELD decoder PCM format: rate=${sampleRate}Hz channels=$channels encoding=$encoding")
+                    if (file != null) writer = writer ?: WavWriter(file, sampleRate, channels)
                 }
                 index >= 0 -> {
                     val output = decoder.getOutputBuffer(index)
                     if (output != null && info.size > 0) {
                         output.position(info.offset)
                         output.limit(info.offset + info.size)
-                        onLevel(calculateLevel(output))
+                        val level = calculateLevel(output)
+                        val peak = (level * 32768f).toInt()
+                        maximumDecodedPeak.accumulateAndGet(peak) { current, next -> maxOf(current, next) }
+                        onLevel(level)
                         val pcm = ByteArray(output.remaining())
                         output.duplicate().get(pcm)
-                        onPcm(pcm)
+                        if (!decodedOutputReported) {
+                            decodedOutputReported = true
+                            Log.i(TAG, "Decoded first AirPods PCM buffer (${pcm.size} bytes, peak=$level)")
+                        }
+                        onPcm(pcm, decodedSampleRate)
                         writer?.write(output)
                         bytesWritten += info.size
                     }
@@ -212,6 +245,7 @@ class HiResMicRecorder(
         private const val CHANNELS = 1
         private const val HEADER_LENGTH = 22
         private const val FRAME_DURATION_US = 7500L
+        private const val INPUT_BUFFER_RETRIES = 50
         private const val TIMEOUT_US = 10000L
         private val STOP = ByteArray(0)
         // AAC AudioSpecificConfig used by the Linux decoder (AAC-ELD, mono, 64 kHz).

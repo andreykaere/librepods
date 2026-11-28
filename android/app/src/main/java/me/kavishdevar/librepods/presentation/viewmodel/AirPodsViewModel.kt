@@ -194,6 +194,14 @@ class AirPodsViewModel(
     private lateinit var service: AirPodsService
     private val _hiResRecordingState = MutableStateFlow(AirPodsService.HiResRecordingState())
     val hiResRecordingState: StateFlow<AirPodsService.HiResRecordingState> = _hiResRecordingState
+    private val _systemWideMicEnabled = MutableStateFlow(false)
+    val systemWideMicEnabled: StateFlow<Boolean> = _systemWideMicEnabled
+    private val _systemWideMicStatus = MutableStateFlow("System-wide microphone routing is off")
+    val systemWideMicStatus: StateFlow<String> = _systemWideMicStatus
+
+    fun setSystemWideMicEnabled(enabled: Boolean) {
+        if (::service.isInitialized) service.setSystemWideMicEnabled(enabled)
+    }
 
     fun toggleHiResRecording() {
         if (!::service.isInitialized) return
@@ -216,6 +224,12 @@ class AirPodsViewModel(
         this.service = service
         viewModelScope.launch {
             service.hiResRecordingState.collect { _hiResRecordingState.value = it }
+        }
+        viewModelScope.launch {
+            service.systemWideMicEnabled.collect { _systemWideMicEnabled.value = it }
+        }
+        viewModelScope.launch {
+            service.systemWideMicStatus.collect { _systemWideMicStatus.value = it }
         }
         this.controlRepo = controlRepo
         this.sharedPreferences = sharedPreferences
