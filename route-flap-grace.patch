@@ -1,0 +1,62 @@
+--- a/android/app/src/main/java/me/kavishdevar/librepods/services/AirPodsService.kt
++++ b/android/app/src/main/java/me/kavishdevar/librepods/services/AirPodsService.kt
+@@ -144,6 +144,9 @@
+ // One capture that yields no audio (e.g. a very short tap, or a route flap) must not switch the
+ // whole system-wide feature off. Only this many empty captures in a row do.
+ private const val MAX_EMPTY_SYSTEM_WIDE_CAPTURES = 3
++// Android moves the recording off the virtual mic ~200 ms after the AirPods mic start and the
++// router moves it back ~150 ms later. The AirPods mic must survive that blip.
++private const val ROUTE_LOSS_GRACE_MS = 600L
+ private const val A2DP_SUSPEND_DURATION_MS = 500L
+ private const val A2DP_RESUME_SETTLE_MS = 100L
+ private const val A2DP_OUTPUT_PROBE_DELAY_MS = 150L
+@@ -181,6 +184,7 @@
+     private var hiResMicRecorder: HiResMicRecorder? = null
+     @Volatile
+     private var hiResMicStopPending = false
++    @Volatile
+     private var emptySystemWideCaptures = 0
+     @Volatile
+     private var hiResMicWasStarted = false
+@@ -191,6 +195,11 @@
+     private val _systemWideMicStatus = MutableStateFlow("System-wide microphone routing is off")
+     val systemWideMicStatus: StateFlow<String> = _systemWideMicStatus
+     private val systemWideCaptureHandler = Handler(Looper.getMainLooper())
++    private val routeLossStopRunnable = Runnable {
++        Log.i(TAG, "SW-MIC route did not return within $ROUTE_LOSS_GRACE_MS ms; stopping AirPods mic")
++        systemWideCaptureRequested = false
++        reconcileSystemWideMicCapture()
++    }
+     lateinit var attManager: ATTManagerv2
+     var airpodsInstance: AirPodsInstance? = null
+     var cameraActive = false
+@@ -279,6 +288,8 @@
+         }
+ 
+         _systemWideMicEnabled.value = true
++        emptySystemWideCaptures = 0
++        systemWideCaptureHandler.removeCallbacks(routeLossStopRunnable)
+         sharedPreferences.edit { putBoolean(PREF_SYSTEM_WIDE_MIC, true) }
+         if (config.bleOnlyMode || BluetoothConnectionManager.aacpSocket?.isConnected != true) {
+             _systemWideMicStatus.value = "System-wide microphone is enabled; waiting for AirPods Bluetooth connection."
+@@ -299,9 +310,19 @@
+             onRouterCaptureStateChanged = { active, sessions, routed, details ->
+                 systemWideCaptureHandler.post {
+                     if (systemWideRouterClient == null) return@post
+-                    systemWideCaptureRequested = active
+                     Log.i(TAG, "SW-MIC router callback: active=$active sessions=$sessions routed=$routed " +
+                         "recorder=${hiResMicRecorder != null} stopPending=$hiResMicStopPending")
++                    if (active) {
++                        systemWideCaptureHandler.removeCallbacks(routeLossStopRunnable)
++                    } else if (systemWideCaptureRequested && hiResMicRecorder != null && !hiResMicStopPending) {
++                        // Route lost while the AirPods mic is running. Stopping now would tear it
++                        // down before it has produced audio, so wait to see if the route returns.
++                        systemWideCaptureHandler.removeCallbacks(routeLossStopRunnable)
++                        systemWideCaptureHandler.postDelayed(routeLossStopRunnable, ROUTE_LOSS_GRACE_MS)
++                        Log.i(TAG, "SW-MIC route lost; deferring AirPods mic stop by $ROUTE_LOSS_GRACE_MS ms")
++                        return@post
++                    }
++                    systemWideCaptureRequested = active
+                     _systemWideMicStatus.value = if (active) {
+                         "AirPods microphone active · $routed of $sessions recording sessions routed"
+                     } else {

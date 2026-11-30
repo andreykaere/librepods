@@ -119,7 +119,7 @@ class ShizukuMicRouterClient(
                 .debuggable(true)
                 // Bump whenever the UserService implementation changes. Shizuku
                 // keeps daemon services alive across APK updates unless this changes.
-                .version(16)
+                .version(18)
             serviceArgs = args
             Shizuku.bindUserService(args, connection)
             onStatus("Binding to Shizuku Mic Router…")

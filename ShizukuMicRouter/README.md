@@ -87,6 +87,25 @@ Automatic routing is started by the **System-wide AirPods microphone** toggle in
 
 When idle, the injector writes silence and the AirPods mic remains off. LibrePods bundles the matching AIDL client and UserService implementation in its own APK. This is required because Shizuku only loads UserService code owned by the requesting app's UID; the standalone Router APK cannot host LibrePods' UserService. The standalone APK remains useful for routing diagnostics and tone tests, but is not required for LibrePods integration.
 
+## A/B diagnostic: AUTO routing without AirPods
+
+Splits "the router's AUTO path" from "the AirPods side". Both buttons run the real AUTO code
+(policy mix, preferred capture devices, recording callback, `writeAutoLoop`, prebuffer) but
+PCM comes from an internal 440 Hz generator instead of LibrePods. The generator only runs
+while Android reports a session routed to the Remote Submix, after a 150 ms delay that stands
+in for AirPods mic-start latency, and auto-stops after 10 minutes.
+
+1. In LibrePods, switch OFF *System-wide AirPods microphone*.
+2. Press one of the two **A/B** buttons.
+3. Record a Telegram voice message and play it back. Tone = routed; room sound = phone mic.
+4. `adb logcat -d | grep -E 'MicRouter'` and look for `Unrouted session`, `Reapplied MIC`,
+   `Synthetic source`, `Starting RemoteSubmix playback`.
+
+The two buttons differ only in idle behavior: the first pauses the injector AudioTrack while
+no app is routed (current code); the second keeps it running with silence (what this README
+describes above). `REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE` in `MicRouterUserService` makes
+the same choice for the real LibrePods-fed path.
+
 ## Routing coverage and limitations
 
 Supported application sources include `MIC`, `CAMCORDER`, `VOICE_RECOGNITION`, `VOICE_COMMUNICATION`, `UNPROCESSED`, and `VOICE_PERFORMANCE`. This covers common recorders, camera apps, Telegram voice messages, Telegram/WhatsApp/Discord/Zoom VoIP audio paths when they request the normal communication capture source, and other apps using those presets.

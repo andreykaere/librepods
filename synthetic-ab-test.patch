@@ -1,0 +1,666 @@
+--- a/ShizukuMicRouter/README.md
++++ b/ShizukuMicRouter/README.md
+@@ -87,6 +87,25 @@
+ 
+ When idle, the injector writes silence and the AirPods mic remains off. LibrePods bundles the matching AIDL client and UserService implementation in its own APK. This is required because Shizuku only loads UserService code owned by the requesting app's UID; the standalone Router APK cannot host LibrePods' UserService. The standalone APK remains useful for routing diagnostics and tone tests, but is not required for LibrePods integration.
+ 
++## A/B diagnostic: AUTO routing without AirPods
++
++Splits "the router's AUTO path" from "the AirPods side". Both buttons run the real AUTO code
++(policy mix, preferred capture devices, recording callback, `writeAutoLoop`, prebuffer) but
++PCM comes from an internal 440 Hz generator instead of LibrePods. The generator only runs
++while Android reports a session routed to the Remote Submix, after a 150 ms delay that stands
++in for AirPods mic-start latency, and auto-stops after 10 minutes.
++
++1. In LibrePods, switch OFF *System-wide AirPods microphone*.
++2. Press one of the two **A/B** buttons.
++3. Record a Telegram voice message and play it back. Tone = routed; room sound = phone mic.
++4. `adb logcat -d | grep -E 'MicRouter'` and look for `Unrouted session`, `Reapplied MIC`,
++   `Synthetic source`, `Starting RemoteSubmix playback`.
++
++The two buttons differ only in idle behavior: the first pauses the injector AudioTrack while
++no app is routed (current code); the second keeps it running with silence (what this README
++describes above). `REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE` in `MicRouterUserService` makes
++the same choice for the real LibrePods-fed path.
++
+ ## Routing coverage and limitations
+ 
+ Supported application sources include `MIC`, `CAMCORDER`, `VOICE_RECOGNITION`, `VOICE_COMMUNICATION`, `UNPROCESSED`, and `VOICE_PERFORMANCE`. This covers common recorders, camera apps, Telegram voice messages, Telegram/WhatsApp/Discord/Zoom VoIP audio paths when they request the normal communication capture source, and other apps using those presets.
+--- a/ShizukuMicRouter/app/src/main/aidl/dev/oai/microuter/IMicRouter.aidl
++++ b/ShizukuMicRouter/app/src/main/aidl/dev/oai/microuter/IMicRouter.aidl
+@@ -17,4 +17,9 @@
+ 
+     // PCM16 little-endian from LibrePods. One-way so the AAC-ELD decoder never blocks on audio IPC.
+     oneway void writePcm(in byte[] pcm, int sampleRate, int channels) = 8;
++
++    // Diagnostic A/B (no LibrePods/AirPods involved): same AUTO path as startAutoRouting(),
++    // but PCM comes from an internal 440 Hz generator that only runs while Android reports a
++    // session routed to the Remote Submix. Auto-stops after 10 minutes.
++    String startSyntheticAutoRouting(boolean keepInjectorRunningWhenIdle) = 9;
+ }
+--- a/ShizukuMicRouter/app/src/main/java/dev/oai/microuter/MainActivity.java
++++ b/ShizukuMicRouter/app/src/main/java/dev/oai/microuter/MainActivity.java
+@@ -116,6 +116,8 @@
+         addButton(root, "Stop automatic routing / restore previous routes", v -> stopAuto());
+         addButton(root, "Test 440 Hz — MIC only", v -> startTone(false));
+         addButton(root, "Test 440 Hz — all common sources", v -> startTone(true));
++        addButton(root, "A/B: AUTO + synthetic tone (injector paused when idle = current)", v -> startSyntheticAuto(false));
++        addButton(root, "A/B: AUTO + synthetic tone (injector keeps running when idle)", v -> startSyntheticAuto(true));
+         addButton(root, "STOP test tone / restore previous routes", v -> stopTone());
+         addButton(root, "Refresh status", v -> refreshStatus());
+ 
+@@ -193,7 +195,7 @@
+                     .daemon(true)
+                     .processNameSuffix("microuter")
+                     .debuggable(true)
+-                    .version(16);
++                    .version(17);
+             Shizuku.bindUserService(serviceArgs, serviceConnection);
+             append("Binding Shizuku UserService…");
+         } catch (Throwable error) {
+@@ -209,6 +211,18 @@
+         runRemote("Start test tone", remote -> remote.startTestTone(allCommonSources));
+     }
+ 
++    private void startSyntheticAuto(boolean keepInjectorRunningWhenIdle) {
++        if (router == null) {
++            append("Connect to Shizuku first.");
++            return;
++        }
++        append("A/B test: turn OFF 'System-wide AirPods microphone' in LibrePods first. Then record a Telegram "
++                + "voice message and say whether you hear a 440 Hz tone. Auto-stops after 10 min; use "
++                + "'Stop automatic routing' to end it sooner.");
++        runRemote("Start synthetic AUTO (idle silence=" + keepInjectorRunningWhenIdle + ")",
++                remote -> remote.startSyntheticAutoRouting(keepInjectorRunningWhenIdle));
++    }
++
+     private void stopTone() {
+         if (router == null) {
+             append("No connected UserService.");
+--- a/ShizukuMicRouter/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
++++ b/ShizukuMicRouter/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
+@@ -61,6 +61,20 @@
+     private static final long PCM_QUEUE_POLL_MS = 5L;
+     private static final long PARTIAL_PCM_FLUSH_MS = 60L;
+     private static final double TWO_PI = Math.PI * 2.0;
++
++    // Diagnostic A/B source. Shaped like the real AirPods path: mono PCM16, 64 kHz, one
++    // AAC-ELD frame (480 samples = 7.5 ms) per chunk, ~4 chunks per 30 ms burst.
++    private static final int SYNTHETIC_SAMPLE_RATE = 64_000;
++    private static final int SYNTHETIC_FRAMES_PER_CHUNK = 480;
++    private static final int SYNTHETIC_CHUNKS_PER_BURST = 4;
++    private static final long SYNTHETIC_BURST_INTERVAL_MS = 30L;
++    private static final long SYNTHETIC_STARTUP_DELAY_MS = 150L; // stands in for AirPods mic-start latency
++    private static final double SYNTHETIC_AMPLITUDE = 1800.0;    // x PCM_FIXED_GAIN, like real mic PCM
++    private static final long SYNTHETIC_MAX_RUN_MS = 10 * 60_000L;
++    // Applies to the real (LibrePods-fed) AUTO path. false = current behavior: pause the
++    // injector AudioTrack while no app is routed. true = keep it running with silence, which
++    // is what the README describes. Flip this after the synthetic A/B to test on real AirPods.
++    private static final boolean REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE = false;
+     private static final int TYPE_REMOTE_SUBMIX = 25; // AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+     private static final int ROLE_INPUT = 1;          // AudioDeviceAttributes.ROLE_INPUT
+ 
+@@ -123,6 +137,11 @@
+     private volatile int routedSessionCount;
+     private volatile int routeStartUnderruns;
+     private volatile int lastWriteResult;
++    // Diagnostic A/B state.
++    private volatile boolean syntheticSource;
++    private volatile boolean idleSilence;
++    private volatile Thread syntheticThread;
++    private final Set<String> unroutedLogged = Collections.synchronizedSet(new HashSet<>());
+     private String mixRegistration;
+     private final Set<String> routeRepairAttempted = new HashSet<>();
+ 
+@@ -208,11 +227,17 @@
+ 
+     @Override
+     public synchronized String startAutoRouting(boolean includeTelephonySources) {
+-        return withShellIdentity(() -> startAutoRoutingInternal(includeTelephonySources));
++        return withShellIdentity(() -> startAutoRoutingInternal(includeTelephonySources, false, false));
++    }
++
++    @Override
++    public synchronized String startSyntheticAutoRouting(boolean keepInjectorRunningWhenIdle) {
++        return withShellIdentity(() -> startAutoRoutingInternal(false, true, keepInjectorRunningWhenIdle));
+     }
+ 
+-    private String startAutoRoutingInternal(boolean includeTelephonySources) {
+-        if (listeners.getRegisteredCallbackCount() == 0) {
++    private String startAutoRoutingInternal(boolean includeTelephonySources, boolean synthetic,
++                                            boolean keepInjectorRunningWhenIdle) {
++        if (!synthetic && listeners.getRegisteredCallbackCount() == 0) {
+             return "FAILED: no LibrePods PCM bridge client is registered. Enable system-wide mic from LibrePods; refusing to route apps to silence.";
+         }
+         try {
+@@ -220,6 +245,10 @@
+             resetCounters();
+             prepareShellAudioContext();
+ 
++            syntheticSource = synthetic;
++            idleSilence = synthetic ? keepInjectorRunningWhenIdle
++                    : REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE;
++            unroutedLogged.clear();
+             int[] sources = allCaptureSources(includeTelephonySources);
+             activeSources = describeSources(sources);
+             buildAndRegisterPolicy(sources);
+@@ -236,9 +265,16 @@
+             writerThread.start();
+ 
+             registerCaptureMonitor();
++            if (synthetic) {
++                Thread feeder = new Thread(this::syntheticFeedLoop, "MicRouter-SyntheticPCM");
++                feeder.setDaemon(true);
++                syntheticThread = feeder;
++                feeder.start();
++            }
+             String result = "AUTO ROUTING STARTED; source presets=" + activeSources
+                     + "; preferredRoutes=" + routeResults
+                     + "; telephonySources=" + includeTelephonySources
++                    + "; synthetic=" + synthetic + "; idleSilence=" + idleSilence
+                     + "; monitor=registered; injector=primed-on-capture"
+                     + "; injectorState=" + injector.getState();
+             Log.i(TAG, result);
+@@ -289,6 +325,8 @@
+                     + " channels=" + channels + " auto=" + autoRoutingEnabled
+                     + " routedSessions=" + routedSessionCount);
+         }
++        // Synthetic A/B: only the internal generator may feed the queue.
++        if (syntheticSource && Binder.getCallingPid() != Process.myPid()) return;
+         if (pcm == null || pcm.length < 2 || !autoRoutingEnabled || routedSessionCount <= 0) return;
+         if (sampleRate < 8_000 || sampleRate > 192_000 || channels < 1 || channels > 2) {
+             Log.w(TAG, "Rejecting unsupported PCM format: rate=" + sampleRate + " channels=" + channels);
+@@ -653,6 +691,18 @@
+                     && device.getType() == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+                     && (mixRegistration == null || mixRegistration.equals(device.getAddress()));
+             if (matchesOurSubmix) routed++;
++            if (!matchesOurSubmix
++                    && unroutedLogged.add(packageName + ":" + config.getClientAudioSessionId())) {
++                // Distinguishes "preference was never/no longer set" from "set but the app
++                // still got the built-in mic" (e.g. the app pins its own device).
++                Log.w(TAG, "Unrouted session " + packageName + ":" + config.getClientAudioSessionId()
++                        + " source=" + sourceName(source)
++                        + " actualDevice=" + deviceText
++                        + " preferredForPreset=" + describePreferredDevices(source)
++                        + " ourMix=" + mixRegistration
++                        + " submixEnumerated=" + isRemoteSubmixEnumerated()
++                        + " silenced=" + config.isClientSilenced());
++            }
+             if (!matchesOurSubmix && SOURCE_MIC == source
+                     && "org.telegram.messenger".equals(packageName)) {
+                 telegramSessionsNeedingRepair.add(config);
+@@ -678,7 +728,10 @@
+         activeSessionCount = active;
+         routedSessionCount = routed;
+         lastCaptureDetails = descriptions.isEmpty() ? "no recording sessions" : String.join(" | ", descriptions);
+-        if (safeConfigs.isEmpty()) routeRepairAttempted.clear();
++        if (safeConfigs.isEmpty()) {
++            routeRepairAttempted.clear();
++            unroutedLogged.clear();
++        }
+         if (routed == 0) {
+             pcmQueue.clear();
+             resetResampler();
+@@ -798,6 +851,8 @@
+         // Prime about 45 ms before playback, then do not append silence to the
+         // RemoteSubmix while Telegram is recording.
+         short[] block = new short[FRAMES_PER_BUFFER * 2];
++        short[] silence = new short[FRAMES_PER_BUFFER * 2];
++        boolean idleSilenceLogged = false;
+         int blockSamples = 0;
+         long partialBlockStartedMs = 0L;
+         boolean primed = false;
+@@ -812,6 +867,19 @@
+                 }
+ 
+                 if (routedSessionCount <= 0) {
++                    if (idleSilence) {
++                        // Keep a live source feeding the Remote Submix while nothing is
++                        // routed, so the submix is not idle when an app opens its recorder.
++                        blockSamples = 0;
++                        partialBlockStartedMs = 0L;
++                        primed = false;
++                        if (!idleSilenceLogged) {
++                            idleSilenceLogged = true;
++                            Log.i(TAG, "Idle: injector kept running with silence (idleSilence=true)");
++                        }
++                        writeIdleSilence(track, silence);
++                        continue;
++                    }
+                     if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
+                     if (blockSamples > 0) {
+                         Arrays.fill(block, (short) 0);
+@@ -889,6 +957,109 @@
+         }
+     }
+ 
++    /** Blocking silence write that paces the idle loop at real time without touching counters. */
++    private void writeIdleSilence(AudioTrack track, short[] silence) {
++        if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) track.play();
++        int written = track.write(silence, 0, silence.length, AudioTrack.WRITE_BLOCKING);
++        if (written < 0) throw new IllegalStateException("AudioTrack.write (idle silence) returned " + written);
++        if (written == 0) SystemClock.sleep(PCM_QUEUE_POLL_MS);
++    }
++
++    /**
++     * Diagnostic A/B source. Calls the same writePcm() entry point LibrePods uses, with the
++     * same shape as the AAC-ELD decoder output, but only while Android reports a session
++     * routed to our Remote Submix and only after SYNTHETIC_STARTUP_DELAY_MS (a stand-in for
++     * the AirPods mic-start latency). Runs on its own thread so it cannot block routing.
++     */
++    private void syntheticFeedLoop() {
++        final Thread self = Thread.currentThread();
++        final long startedMs = SystemClock.uptimeMillis();
++        final double step = TWO_PI * TONE_HZ / SYNTHETIC_SAMPLE_RATE;
++        double phase = 0.0;
++        boolean wasRouted = false;
++        long nextBurstMs = 0L;
++        try {
++            while (running && syntheticSource && syntheticThread == self) {
++                long now = SystemClock.uptimeMillis();
++                if (now - startedMs > SYNTHETIC_MAX_RUN_MS) {
++                    Log.w(TAG, "Synthetic A/B timed out; stopping and restoring routes");
++                    new Thread(() -> stopAutoRouting(), "MicRouter-SyntheticTimeout").start();
++                    return;
++                }
++                if (routedSessionCount <= 0) {
++                    wasRouted = false;
++                    SystemClock.sleep(5L);
++                    continue;
++                }
++                if (!wasRouted) {
++                    wasRouted = true;
++                    nextBurstMs = now + SYNTHETIC_STARTUP_DELAY_MS;
++                    Log.i(TAG, "Synthetic source: route detected; first PCM burst in "
++                            + SYNTHETIC_STARTUP_DELAY_MS + " ms");
++                }
++                if (now < nextBurstMs) {
++                    SystemClock.sleep(Math.max(1L, Math.min(5L, nextBurstMs - now)));
++                    continue;
++                }
++                for (int chunk = 0; chunk < SYNTHETIC_CHUNKS_PER_BURST; chunk++) {
++                    byte[] pcm = new byte[SYNTHETIC_FRAMES_PER_CHUNK * 2];
++                    for (int i = 0; i < SYNTHETIC_FRAMES_PER_CHUNK; i++) {
++                        short sample = (short) Math.round(Math.sin(phase) * SYNTHETIC_AMPLITUDE);
++                        phase += step;
++                        if (phase >= TWO_PI) phase -= TWO_PI;
++                        pcm[2 * i] = (byte) (sample & 0xFF);
++                        pcm[2 * i + 1] = (byte) ((sample >> 8) & 0xFF);
++                    }
++                    writePcm(pcm, SYNTHETIC_SAMPLE_RATE, 1);
++                }
++                nextBurstMs += SYNTHETIC_BURST_INTERVAL_MS;
++                if (nextBurstMs < now - 100L) nextBurstMs = now + SYNTHETIC_BURST_INTERVAL_MS; // resync after a stall
++            }
++        } catch (Throwable error) {
++            lastError = "synthetic source: " + rootCause(error);
++            Log.e(TAG, "Synthetic source stopped", error);
++        }
++    }
++
++    /** Non-blocking check (findRemoteSubmixInput() sleeps and retries; this must not). */
++    private boolean isRemoteSubmixEnumerated() {
++        AudioManager manager = audioManager;
++        String registration = mixRegistration;
++        if (manager == null || registration == null) return false;
++        try {
++            for (AudioDeviceInfo device : manager.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
++                if (device.getType() == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
++                        && registration.equals(device.getAddress())) return true;
++            }
++        } catch (Throwable ignored) {
++        }
++        return false;
++    }
++
++    /** Current preferred input devices for a capture preset, as "[type=25,addr=...;...]". */
++    private String describePreferredDevices(int source) {
++        AudioManager manager = audioManager;
++        if (manager == null) return "unavailable";
++        try {
++            Class<?> attributesClass = Class.forName("android.media.AudioDeviceAttributes");
++            List<?> devices = (List<?>) AudioManager.class
++                    .getMethod("getPreferredDevicesForCapturePreset", int.class)
++                    .invoke(manager, source);
++            if (devices == null || devices.isEmpty()) return "[]";
++            Method getType = attributesClass.getMethod("getType");
++            Method getAddress = attributesClass.getMethod("getAddress");
++            StringBuilder builder = new StringBuilder("[");
++            for (Object device : devices) {
++                if (builder.length() > 1) builder.append(';');
++                builder.append("type=").append(getType.invoke(device))
++                        .append(",addr=").append(getAddress.invoke(device));
++            }
++            return builder.append(']').toString();
++        } catch (Throwable error) {
++            return "error:" + rootCause(error).getClass().getSimpleName();
++        }
++    }
++
+     private int writeTrack(AudioTrack track, short[] samples) {
+         int offset = 0;
+         int zeroWrites = 0;
+@@ -1006,6 +1177,9 @@
+         notifyCaptureState();
+         stopCaptureMonitor();
+         running = false;
++        syntheticSource = false;
++        idleSilence = false;
++        syntheticThread = null;
+         AudioTrack track = injector;
+         Thread thread = writerThread;
+         if (track != null) {
+@@ -1065,6 +1239,8 @@
+                 + "; injectorState=" + trackState
+                 + "; mode=" + mode
+                 + "; autoRoutingEnabled=" + autoRoutingEnabled
++                + "; synthetic=" + syntheticSource
++                + "; idleSilence=" + idleSilence
+                 + "; sources=" + activeSources
+                 + "; preferredRoutes=" + routeResults
+                 + "; activeSessions=" + activeSessionCount
+--- a/android/app/src/main/aidl/dev/oai/microuter/IMicRouter.aidl
++++ b/android/app/src/main/aidl/dev/oai/microuter/IMicRouter.aidl
+@@ -17,4 +17,9 @@
+ 
+     // PCM16 little-endian from LibrePods. One-way so the AAC-ELD decoder never blocks on audio IPC.
+     oneway void writePcm(in byte[] pcm, int sampleRate, int channels) = 8;
++
++    // Diagnostic A/B (no LibrePods/AirPods involved): same AUTO path as startAutoRouting(),
++    // but PCM comes from an internal 440 Hz generator that only runs while Android reports a
++    // session routed to the Remote Submix. Auto-stops after 10 minutes.
++    String startSyntheticAutoRouting(boolean keepInjectorRunningWhenIdle) = 9;
+ }
+--- a/android/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
++++ b/android/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
+@@ -61,6 +61,20 @@
+     private static final long PCM_QUEUE_POLL_MS = 5L;
+     private static final long PARTIAL_PCM_FLUSH_MS = 60L;
+     private static final double TWO_PI = Math.PI * 2.0;
++
++    // Diagnostic A/B source. Shaped like the real AirPods path: mono PCM16, 64 kHz, one
++    // AAC-ELD frame (480 samples = 7.5 ms) per chunk, ~4 chunks per 30 ms burst.
++    private static final int SYNTHETIC_SAMPLE_RATE = 64_000;
++    private static final int SYNTHETIC_FRAMES_PER_CHUNK = 480;
++    private static final int SYNTHETIC_CHUNKS_PER_BURST = 4;
++    private static final long SYNTHETIC_BURST_INTERVAL_MS = 30L;
++    private static final long SYNTHETIC_STARTUP_DELAY_MS = 150L; // stands in for AirPods mic-start latency
++    private static final double SYNTHETIC_AMPLITUDE = 1800.0;    // x PCM_FIXED_GAIN, like real mic PCM
++    private static final long SYNTHETIC_MAX_RUN_MS = 10 * 60_000L;
++    // Applies to the real (LibrePods-fed) AUTO path. false = current behavior: pause the
++    // injector AudioTrack while no app is routed. true = keep it running with silence, which
++    // is what the README describes. Flip this after the synthetic A/B to test on real AirPods.
++    private static final boolean REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE = false;
+     private static final int TYPE_REMOTE_SUBMIX = 25; // AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+     private static final int ROLE_INPUT = 1;          // AudioDeviceAttributes.ROLE_INPUT
+ 
+@@ -123,6 +137,11 @@
+     private volatile int routedSessionCount;
+     private volatile int routeStartUnderruns;
+     private volatile int lastWriteResult;
++    // Diagnostic A/B state.
++    private volatile boolean syntheticSource;
++    private volatile boolean idleSilence;
++    private volatile Thread syntheticThread;
++    private final Set<String> unroutedLogged = Collections.synchronizedSet(new HashSet<>());
+     private String mixRegistration;
+     private final Set<String> routeRepairAttempted = new HashSet<>();
+ 
+@@ -208,11 +227,17 @@
+ 
+     @Override
+     public synchronized String startAutoRouting(boolean includeTelephonySources) {
+-        return withShellIdentity(() -> startAutoRoutingInternal(includeTelephonySources));
++        return withShellIdentity(() -> startAutoRoutingInternal(includeTelephonySources, false, false));
++    }
++
++    @Override
++    public synchronized String startSyntheticAutoRouting(boolean keepInjectorRunningWhenIdle) {
++        return withShellIdentity(() -> startAutoRoutingInternal(false, true, keepInjectorRunningWhenIdle));
+     }
+ 
+-    private String startAutoRoutingInternal(boolean includeTelephonySources) {
+-        if (listeners.getRegisteredCallbackCount() == 0) {
++    private String startAutoRoutingInternal(boolean includeTelephonySources, boolean synthetic,
++                                            boolean keepInjectorRunningWhenIdle) {
++        if (!synthetic && listeners.getRegisteredCallbackCount() == 0) {
+             return "FAILED: no LibrePods PCM bridge client is registered. Enable system-wide mic from LibrePods; refusing to route apps to silence.";
+         }
+         try {
+@@ -220,6 +245,10 @@
+             resetCounters();
+             prepareShellAudioContext();
+ 
++            syntheticSource = synthetic;
++            idleSilence = synthetic ? keepInjectorRunningWhenIdle
++                    : REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE;
++            unroutedLogged.clear();
+             int[] sources = allCaptureSources(includeTelephonySources);
+             activeSources = describeSources(sources);
+             buildAndRegisterPolicy(sources);
+@@ -236,9 +265,16 @@
+             writerThread.start();
+ 
+             registerCaptureMonitor();
++            if (synthetic) {
++                Thread feeder = new Thread(this::syntheticFeedLoop, "MicRouter-SyntheticPCM");
++                feeder.setDaemon(true);
++                syntheticThread = feeder;
++                feeder.start();
++            }
+             String result = "AUTO ROUTING STARTED; source presets=" + activeSources
+                     + "; preferredRoutes=" + routeResults
+                     + "; telephonySources=" + includeTelephonySources
++                    + "; synthetic=" + synthetic + "; idleSilence=" + idleSilence
+                     + "; monitor=registered; injector=primed-on-capture"
+                     + "; injectorState=" + injector.getState();
+             Log.i(TAG, result);
+@@ -289,6 +325,8 @@
+                     + " channels=" + channels + " auto=" + autoRoutingEnabled
+                     + " routedSessions=" + routedSessionCount);
+         }
++        // Synthetic A/B: only the internal generator may feed the queue.
++        if (syntheticSource && Binder.getCallingPid() != Process.myPid()) return;
+         if (pcm == null || pcm.length < 2 || !autoRoutingEnabled || routedSessionCount <= 0) return;
+         if (sampleRate < 8_000 || sampleRate > 192_000 || channels < 1 || channels > 2) {
+             Log.w(TAG, "Rejecting unsupported PCM format: rate=" + sampleRate + " channels=" + channels);
+@@ -653,6 +691,18 @@
+                     && device.getType() == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+                     && (mixRegistration == null || mixRegistration.equals(device.getAddress()));
+             if (matchesOurSubmix) routed++;
++            if (!matchesOurSubmix
++                    && unroutedLogged.add(packageName + ":" + config.getClientAudioSessionId())) {
++                // Distinguishes "preference was never/no longer set" from "set but the app
++                // still got the built-in mic" (e.g. the app pins its own device).
++                Log.w(TAG, "Unrouted session " + packageName + ":" + config.getClientAudioSessionId()
++                        + " source=" + sourceName(source)
++                        + " actualDevice=" + deviceText
++                        + " preferredForPreset=" + describePreferredDevices(source)
++                        + " ourMix=" + mixRegistration
++                        + " submixEnumerated=" + isRemoteSubmixEnumerated()
++                        + " silenced=" + config.isClientSilenced());
++            }
+             if (!matchesOurSubmix && SOURCE_MIC == source
+                     && "org.telegram.messenger".equals(packageName)) {
+                 telegramSessionsNeedingRepair.add(config);
+@@ -678,7 +728,10 @@
+         activeSessionCount = active;
+         routedSessionCount = routed;
+         lastCaptureDetails = descriptions.isEmpty() ? "no recording sessions" : String.join(" | ", descriptions);
+-        if (safeConfigs.isEmpty()) routeRepairAttempted.clear();
++        if (safeConfigs.isEmpty()) {
++            routeRepairAttempted.clear();
++            unroutedLogged.clear();
++        }
+         if (routed == 0) {
+             pcmQueue.clear();
+             resetResampler();
+@@ -798,6 +851,8 @@
+         // Prime about 45 ms before playback, then do not append silence to the
+         // RemoteSubmix while Telegram is recording.
+         short[] block = new short[FRAMES_PER_BUFFER * 2];
++        short[] silence = new short[FRAMES_PER_BUFFER * 2];
++        boolean idleSilenceLogged = false;
+         int blockSamples = 0;
+         long partialBlockStartedMs = 0L;
+         boolean primed = false;
+@@ -812,6 +867,19 @@
+                 }
+ 
+                 if (routedSessionCount <= 0) {
++                    if (idleSilence) {
++                        // Keep a live source feeding the Remote Submix while nothing is
++                        // routed, so the submix is not idle when an app opens its recorder.
++                        blockSamples = 0;
++                        partialBlockStartedMs = 0L;
++                        primed = false;
++                        if (!idleSilenceLogged) {
++                            idleSilenceLogged = true;
++                            Log.i(TAG, "Idle: injector kept running with silence (idleSilence=true)");
++                        }
++                        writeIdleSilence(track, silence);
++                        continue;
++                    }
+                     if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
+                     if (blockSamples > 0) {
+                         Arrays.fill(block, (short) 0);
+@@ -889,6 +957,109 @@
+         }
+     }
+ 
++    /** Blocking silence write that paces the idle loop at real time without touching counters. */
++    private void writeIdleSilence(AudioTrack track, short[] silence) {
++        if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) track.play();
++        int written = track.write(silence, 0, silence.length, AudioTrack.WRITE_BLOCKING);
++        if (written < 0) throw new IllegalStateException("AudioTrack.write (idle silence) returned " + written);
++        if (written == 0) SystemClock.sleep(PCM_QUEUE_POLL_MS);
++    }
++
++    /**
++     * Diagnostic A/B source. Calls the same writePcm() entry point LibrePods uses, with the
++     * same shape as the AAC-ELD decoder output, but only while Android reports a session
++     * routed to our Remote Submix and only after SYNTHETIC_STARTUP_DELAY_MS (a stand-in for
++     * the AirPods mic-start latency). Runs on its own thread so it cannot block routing.
++     */
++    private void syntheticFeedLoop() {
++        final Thread self = Thread.currentThread();
++        final long startedMs = SystemClock.uptimeMillis();
++        final double step = TWO_PI * TONE_HZ / SYNTHETIC_SAMPLE_RATE;
++        double phase = 0.0;
++        boolean wasRouted = false;
++        long nextBurstMs = 0L;
++        try {
++            while (running && syntheticSource && syntheticThread == self) {
++                long now = SystemClock.uptimeMillis();
++                if (now - startedMs > SYNTHETIC_MAX_RUN_MS) {
++                    Log.w(TAG, "Synthetic A/B timed out; stopping and restoring routes");
++                    new Thread(() -> stopAutoRouting(), "MicRouter-SyntheticTimeout").start();
++                    return;
++                }
++                if (routedSessionCount <= 0) {
++                    wasRouted = false;
++                    SystemClock.sleep(5L);
++                    continue;
++                }
++                if (!wasRouted) {
++                    wasRouted = true;
++                    nextBurstMs = now + SYNTHETIC_STARTUP_DELAY_MS;
++                    Log.i(TAG, "Synthetic source: route detected; first PCM burst in "
++                            + SYNTHETIC_STARTUP_DELAY_MS + " ms");
++                }
++                if (now < nextBurstMs) {
++                    SystemClock.sleep(Math.max(1L, Math.min(5L, nextBurstMs - now)));
++                    continue;
++                }
++                for (int chunk = 0; chunk < SYNTHETIC_CHUNKS_PER_BURST; chunk++) {
++                    byte[] pcm = new byte[SYNTHETIC_FRAMES_PER_CHUNK * 2];
++                    for (int i = 0; i < SYNTHETIC_FRAMES_PER_CHUNK; i++) {
++                        short sample = (short) Math.round(Math.sin(phase) * SYNTHETIC_AMPLITUDE);
++                        phase += step;
++                        if (phase >= TWO_PI) phase -= TWO_PI;
++                        pcm[2 * i] = (byte) (sample & 0xFF);
++                        pcm[2 * i + 1] = (byte) ((sample >> 8) & 0xFF);
++                    }
++                    writePcm(pcm, SYNTHETIC_SAMPLE_RATE, 1);
++                }
++                nextBurstMs += SYNTHETIC_BURST_INTERVAL_MS;
++                if (nextBurstMs < now - 100L) nextBurstMs = now + SYNTHETIC_BURST_INTERVAL_MS; // resync after a stall
++            }
++        } catch (Throwable error) {
++            lastError = "synthetic source: " + rootCause(error);
++            Log.e(TAG, "Synthetic source stopped", error);
++        }
++    }
++
++    /** Non-blocking check (findRemoteSubmixInput() sleeps and retries; this must not). */
++    private boolean isRemoteSubmixEnumerated() {
++        AudioManager manager = audioManager;
++        String registration = mixRegistration;
++        if (manager == null || registration == null) return false;
++        try {
++            for (AudioDeviceInfo device : manager.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
++                if (device.getType() == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
++                        && registration.equals(device.getAddress())) return true;
++            }
++        } catch (Throwable ignored) {
++        }
++        return false;
++    }
++
++    /** Current preferred input devices for a capture preset, as "[type=25,addr=...;...]". */
++    private String describePreferredDevices(int source) {
++        AudioManager manager = audioManager;
++        if (manager == null) return "unavailable";
++        try {
++            Class<?> attributesClass = Class.forName("android.media.AudioDeviceAttributes");
++            List<?> devices = (List<?>) AudioManager.class
++                    .getMethod("getPreferredDevicesForCapturePreset", int.class)
++                    .invoke(manager, source);
++            if (devices == null || devices.isEmpty()) return "[]";
++            Method getType = attributesClass.getMethod("getType");
++            Method getAddress = attributesClass.getMethod("getAddress");
++            StringBuilder builder = new StringBuilder("[");
++            for (Object device : devices) {
++                if (builder.length() > 1) builder.append(';');
++                builder.append("type=").append(getType.invoke(device))
++                        .append(",addr=").append(getAddress.invoke(device));
++            }
++            return builder.append(']').toString();
++        } catch (Throwable error) {
++            return "error:" + rootCause(error).getClass().getSimpleName();
++        }
++    }
++
+     private int writeTrack(AudioTrack track, short[] samples) {
+         int offset = 0;
+         int zeroWrites = 0;
+@@ -1006,6 +1177,9 @@
+         notifyCaptureState();
+         stopCaptureMonitor();
+         running = false;
++        syntheticSource = false;
++        idleSilence = false;
++        syntheticThread = null;
+         AudioTrack track = injector;
+         Thread thread = writerThread;
+         if (track != null) {
+@@ -1065,6 +1239,8 @@
+                 + "; injectorState=" + trackState
+                 + "; mode=" + mode
+                 + "; autoRoutingEnabled=" + autoRoutingEnabled
++                + "; synthetic=" + syntheticSource
++                + "; idleSilence=" + idleSilence
+                 + "; sources=" + activeSources
+                 + "; preferredRoutes=" + routeResults
+                 + "; activeSessions=" + activeSessionCount
+--- a/android/app/src/main/java/me/kavishdevar/librepods/services/ShizukuMicRouterClient.kt
++++ b/android/app/src/main/java/me/kavishdevar/librepods/services/ShizukuMicRouterClient.kt
+@@ -119,7 +119,7 @@
+                 .debuggable(true)
+                 // Bump whenever the UserService implementation changes. Shizuku
+                 // keeps daemon services alive across APK updates unless this changes.
+-                .version(16)
++                .version(17)
+             serviceArgs = args
+             Shizuku.bindUserService(args, connection)
+             onStatus("Binding to Shizuku Mic Router…")

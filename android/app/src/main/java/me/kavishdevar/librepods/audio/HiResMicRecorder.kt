@@ -15,6 +15,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+/** A capture ended without a single decoded PCM byte: the AirPods sent nothing decodable. */
+class NoDecodableAudioException(message: String) : IllegalStateException(message)
+
 /** Decodes AirPods' AACP 0x58 AAC-ELD uplink and stores it as a mono PCM WAV. */
 class HiResMicRecorder(
     private val outputFile: File?,
@@ -27,12 +30,19 @@ class HiResMicRecorder(
     private val receivedSdus = AtomicLong()
     private val maximumDecodedPeak = AtomicInteger()
     @Volatile private var decodedSampleRate = SAMPLE_RATE
+    @Volatile private var firstSduNanos = 0L
+    @Volatile private var lastSduNanos = 0L
     private var decodedOutputReported = false
     private val worker = Thread(::decodeLoop, "librepods-hires-mic").apply { start() }
 
     fun offerSdu(sdu: ByteArray) {
         val count = receivedSdus.incrementAndGet()
-        if (count == 1L) Log.i(TAG, "Received first AirPods AAC-ELD SDU (${sdu.size} bytes)")
+        val nowNanos = System.nanoTime()
+        if (count == 1L) {
+            firstSduNanos = nowNanos
+            Log.i(TAG, "Received first AirPods AAC-ELD SDU (${sdu.size} bytes)")
+        }
+        lastSduNanos = nowNanos
         if (running.get() && !sdus.offer(sdu.copyOf())) {
             Log.w(TAG, "Dropping hi-res microphone SDU because decoder is behind")
         }
@@ -118,10 +128,12 @@ class HiResMicRecorder(
             try { wav?.close() } catch (t: Throwable) { if (failure == null) failure = t }
             if (failure == null && decodedBytes == 0L) {
                 outputFile?.delete()
-                failure = IllegalStateException("AirPods did not provide decodable audio")
+                failure = NoDecodableAudioException("AirPods did not provide decodable audio")
             }
+            val spanSeconds = (lastSduNanos - firstSduNanos) / 1_000_000_000.0
+            val measuredRate = if (spanSeconds > 1.0) (decodedBytes / 2.0 / spanSeconds).toInt() else 0
             Log.i(TAG, "Capture ended: SDUs=${receivedSdus.get()}, decodedPcmBytes=$decodedBytes, " +
-                "maxPeak=${maximumDecodedPeak.get() / 32768f}")
+                "maxPeak=${maximumDecodedPeak.get() / 32768f}, measuredRate=${measuredRate}Hz")
             onStopped(if (failure == null) Result.success(outputFile) else Result.failure(failure!!))
         }
     }
@@ -151,9 +163,14 @@ class HiResMicRecorder(
                     check(encoding == android.media.AudioFormat.ENCODING_PCM_16BIT) { "Unsupported decoded PCM format: $encoding" }
                     check(channels == CHANNELS) { "Expected mono decoded audio, got $channels channels" }
                     check(sampleRate in 8_000..192_000) { "Invalid decoded sample rate: $sampleRate" }
-                    decodedSampleRate = sampleRate
-                    Log.i(TAG, "AAC-ELD decoder PCM format: rate=${sampleRate}Hz channels=$channels encoding=$encoding")
-                    if (file != null) writer = writer ?: WavWriter(file, sampleRate, channels)
+                    // The AirPods deliver 4 x 480-sample frames per 30 ms = 64,000 samples/s. The
+                    // AudioSpecificConfig below names 48 kHz, so the codec reports 48 kHz once real
+                    // frames arrive. Labelling the audio with that rate plays it back ~33% too slow
+                    // and ~5 semitones too low, so the rate is fixed here instead of trusted.
+                    decodedSampleRate = SAMPLE_RATE
+                    Log.i(TAG, "AAC-ELD decoder PCM format: reported rate=${sampleRate}Hz channels=$channels " +
+                        "encoding=$encoding; labelling output as ${SAMPLE_RATE}Hz")
+                    if (file != null) writer = writer ?: WavWriter(file, SAMPLE_RATE, channels)
                 }
                 index >= 0 -> {
                     val output = decoder.getOutputBuffer(index)

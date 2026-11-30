@@ -116,6 +116,8 @@ public final class MainActivity extends Activity {
         addButton(root, "Stop automatic routing / restore previous routes", v -> stopAuto());
         addButton(root, "Test 440 Hz — MIC only", v -> startTone(false));
         addButton(root, "Test 440 Hz — all common sources", v -> startTone(true));
+        addButton(root, "A/B: AUTO + synthetic tone (injector paused when idle = current)", v -> startSyntheticAuto(false));
+        addButton(root, "A/B: AUTO + synthetic tone (injector keeps running when idle)", v -> startSyntheticAuto(true));
         addButton(root, "STOP test tone / restore previous routes", v -> stopTone());
         addButton(root, "Refresh status", v -> refreshStatus());
 
@@ -193,7 +195,7 @@ public final class MainActivity extends Activity {
                     .daemon(true)
                     .processNameSuffix("microuter")
                     .debuggable(true)
-                    .version(16);
+                    .version(17);
             Shizuku.bindUserService(serviceArgs, serviceConnection);
             append("Binding Shizuku UserService…");
         } catch (Throwable error) {
@@ -207,6 +209,18 @@ public final class MainActivity extends Activity {
             return;
         }
         runRemote("Start test tone", remote -> remote.startTestTone(allCommonSources));
+    }
+
+    private void startSyntheticAuto(boolean keepInjectorRunningWhenIdle) {
+        if (router == null) {
+            append("Connect to Shizuku first.");
+            return;
+        }
+        append("A/B test: turn OFF 'System-wide AirPods microphone' in LibrePods first. Then record a Telegram "
+                + "voice message and say whether you hear a 440 Hz tone. Auto-stops after 10 min; use "
+                + "'Stop automatic routing' to end it sooner.");
+        runRemote("Start synthetic AUTO (idle silence=" + keepInjectorRunningWhenIdle + ")",
+                remote -> remote.startSyntheticAutoRouting(keepInjectorRunningWhenIdle));
     }
 
     private void stopTone() {

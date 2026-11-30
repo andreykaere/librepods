@@ -1,0 +1,67 @@
+--- a/ShizukuMicRouter/app/src/main/java/dev/oai/microuter/MainActivity.java
++++ b/ShizukuMicRouter/app/src/main/java/dev/oai/microuter/MainActivity.java
+@@ -116,7 +116,7 @@
+         addButton(root, "Stop automatic routing / restore previous routes", v -> stopAuto());
+         addButton(root, "Test 440 Hz — MIC only", v -> startTone(false));
+         addButton(root, "Test 440 Hz — all common sources", v -> startTone(true));
+-        addButton(root, "A/B: AUTO + synthetic tone (injector paused when idle = current)", v -> startSyntheticAuto(false));
++        addButton(root, "A/B: AUTO + synthetic tone (injector paused when idle = old behavior)", v -> startSyntheticAuto(false));
+         addButton(root, "A/B: AUTO + synthetic tone (injector keeps running when idle)", v -> startSyntheticAuto(true));
+         addButton(root, "STOP test tone / restore previous routes", v -> stopTone());
+         addButton(root, "Refresh status", v -> refreshStatus());
+@@ -195,7 +195,7 @@
+                     .daemon(true)
+                     .processNameSuffix("microuter")
+                     .debuggable(true)
+-                    .version(17);
++                    .version(18);
+             Shizuku.bindUserService(serviceArgs, serviceConnection);
+             append("Binding Shizuku UserService…");
+         } catch (Throwable error) {
+--- a/ShizukuMicRouter/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
++++ b/ShizukuMicRouter/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
+@@ -71,10 +71,11 @@
+     private static final long SYNTHETIC_STARTUP_DELAY_MS = 150L; // stands in for AirPods mic-start latency
+     private static final double SYNTHETIC_AMPLITUDE = 1800.0;    // x PCM_FIXED_GAIN, like real mic PCM
+     private static final long SYNTHETIC_MAX_RUN_MS = 10 * 60_000L;
+-    // Applies to the real (LibrePods-fed) AUTO path. false = current behavior: pause the
+-    // injector AudioTrack while no app is routed. true = keep it running with silence, which
+-    // is what the README describes. Flip this after the synthetic A/B to test on real AirPods.
+-    private static final boolean REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE = false;
++    // Applies to the real (LibrePods-fed) AUTO path. true = keep the injector AudioTrack
++    // running with silence while no app is routed (what the README describes). false = the
++    // old behavior of pausing it, which the synthetic A/B showed leaves apps such as Telegram
++    // on the built-in mic: only the keep-running variant got the tone routed.
++    private static final boolean REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE = true;
+     private static final int TYPE_REMOTE_SUBMIX = 25; // AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+     private static final int ROLE_INPUT = 1;          // AudioDeviceAttributes.ROLE_INPUT
+ 
+--- a/android/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
++++ b/android/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
+@@ -71,10 +71,11 @@
+     private static final long SYNTHETIC_STARTUP_DELAY_MS = 150L; // stands in for AirPods mic-start latency
+     private static final double SYNTHETIC_AMPLITUDE = 1800.0;    // x PCM_FIXED_GAIN, like real mic PCM
+     private static final long SYNTHETIC_MAX_RUN_MS = 10 * 60_000L;
+-    // Applies to the real (LibrePods-fed) AUTO path. false = current behavior: pause the
+-    // injector AudioTrack while no app is routed. true = keep it running with silence, which
+-    // is what the README describes. Flip this after the synthetic A/B to test on real AirPods.
+-    private static final boolean REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE = false;
++    // Applies to the real (LibrePods-fed) AUTO path. true = keep the injector AudioTrack
++    // running with silence while no app is routed (what the README describes). false = the
++    // old behavior of pausing it, which the synthetic A/B showed leaves apps such as Telegram
++    // on the built-in mic: only the keep-running variant got the tone routed.
++    private static final boolean REAL_AUTO_KEEP_INJECTOR_RUNNING_WHEN_IDLE = true;
+     private static final int TYPE_REMOTE_SUBMIX = 25; // AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+     private static final int ROLE_INPUT = 1;          // AudioDeviceAttributes.ROLE_INPUT
+ 
+--- a/android/app/src/main/java/me/kavishdevar/librepods/services/ShizukuMicRouterClient.kt
++++ b/android/app/src/main/java/me/kavishdevar/librepods/services/ShizukuMicRouterClient.kt
+@@ -119,7 +119,7 @@
+                 .debuggable(true)
+                 // Bump whenever the UserService implementation changes. Shizuku
+                 // keeps daemon services alive across APK updates unless this changes.
+-                .version(17)
++                .version(18)
+             serviceArgs = args
+             Shizuku.bindUserService(args, connection)
+             onStatus("Binding to Shizuku Mic Router…")

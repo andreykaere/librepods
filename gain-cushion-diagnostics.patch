@@ -1,0 +1,129 @@
+--- a/android/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
++++ b/android/app/src/main/java/dev/oai/microuter/MicRouterUserService.java
+@@ -55,9 +55,11 @@
+     private static final int SAMPLE_RATE = 48_000;
+     private static final int TONE_HZ = 440;
+     private static final int FRAMES_PER_BUFFER = 960; // 20 ms at 48 kHz
+-    private static final double PCM_FIXED_GAIN = 5.0;
++    private static final double PCM_FIXED_GAIN = 1.0; // was 5.0: too loud, and the hard clamp clipped peaks
+     private static final int PCM_PEAK_LIMIT = 31_129; // 95% of full scale
+-    private static final int PCM_PRIME_CHUNKS = 6; // about 45 ms, like EarPort's PipeWire ring
++    // One chunk is one AAC-ELD frame (7.5 ms) and the AirPods deliver about four per 30 ms burst,
++    // so 6 chunks (45 ms) left ~15 ms of jitter margin. 12 chunks = ~90 ms.
++    private static final int PCM_PRIME_CHUNKS = 12;
+     private static final long PCM_QUEUE_POLL_MS = 5L;
+     private static final long PARTIAL_PCM_FLUSH_MS = 60L;
+     private static final double TWO_PI = Math.PI * 2.0;
+@@ -69,7 +71,7 @@
+     private static final int SYNTHETIC_CHUNKS_PER_BURST = 4;
+     private static final long SYNTHETIC_BURST_INTERVAL_MS = 30L;
+     private static final long SYNTHETIC_STARTUP_DELAY_MS = 150L; // stands in for AirPods mic-start latency
+-    private static final double SYNTHETIC_AMPLITUDE = 1800.0;    // x PCM_FIXED_GAIN, like real mic PCM
++    private static final double SYNTHETIC_AMPLITUDE = 6000.0;
+     private static final long SYNTHETIC_MAX_RUN_MS = 10 * 60_000L;
+     // Applies to the real (LibrePods-fed) AUTO path. true = keep the injector AudioTrack
+     // running with silence while no app is routed (what the README describes). false = the
+@@ -112,7 +114,7 @@
+             }
+         }
+     };
+-    private final ArrayBlockingQueue<short[]> pcmQueue = new ArrayBlockingQueue<>(24);
++    private final ArrayBlockingQueue<short[]> pcmQueue = new ArrayBlockingQueue<>(48);
+     private final AtomicLong pcmChunksReceived = new AtomicLong();
+     private final AtomicLong pcmBytesReceived = new AtomicLong();
+     private final AtomicLong pcmChunksDropped = new AtomicLong();
+@@ -854,6 +856,8 @@
+         short[] block = new short[FRAMES_PER_BUFFER * 2];
+         short[] silence = new short[FRAMES_PER_BUFFER * 2];
+         boolean idleSilenceLogged = false;
++        int lastUnderruns = 0;
++        long playStartedMs = 0L;
+         int blockSamples = 0;
+         long partialBlockStartedMs = 0L;
+         boolean primed = false;
+@@ -899,7 +903,25 @@
+                     }
+                     track.play();
+                     primed = true;
++                    playStartedMs = SystemClock.uptimeMillis();
++                    lastUnderruns = track.getUnderrunCount();
+                     Log.i(TAG, "Starting RemoteSubmix playback after PCM prebuffer: chunks=" + pcmQueue.size());
++                } else {
++                    int underruns = track.getUnderrunCount();
++                    if (underruns != lastUnderruns) {
++                        lastUnderruns = underruns;
++                        // Ignore the start-up race between play() and the first write.
++                        if (SystemClock.uptimeMillis() - playStartedMs > 300L) {
++                            // The injector ran dry. Draining whatever arrives next would leave it at
++                            // zero cushion, so every later gap between bursts would underrun again.
++                            // Pause, let the queue refill to the full cushion, then resume.
++                            track.pause();
++                            primed = false;
++                            Log.w(TAG, "Injector underrun (" + underruns + " total); re-buffering "
++                                    + PCM_PRIME_CHUNKS + " chunks");
++                            continue;
++                        }
++                    }
+                 }
+ 
+                 short[] chunk = pcmQueue.poll(PCM_QUEUE_POLL_MS, TimeUnit.MILLISECONDS);
+--- a/android/app/src/main/java/me/kavishdevar/librepods/services/ShizukuMicRouterClient.kt
++++ b/android/app/src/main/java/me/kavishdevar/librepods/services/ShizukuMicRouterClient.kt
+@@ -119,7 +119,7 @@
+                 .debuggable(true)
+                 // Bump whenever the UserService implementation changes. Shizuku
+                 // keeps daemon services alive across APK updates unless this changes.
+-                .version(18)
++                .version(19)
+             serviceArgs = args
+             Shizuku.bindUserService(args, connection)
+             onStatus("Binding to Shizuku Mic Router…")
+--- a/android/app/src/main/java/me/kavishdevar/librepods/audio/HiResMicRecorder.kt
++++ b/android/app/src/main/java/me/kavishdevar/librepods/audio/HiResMicRecorder.kt
+@@ -32,6 +32,10 @@
+     @Volatile private var decodedSampleRate = SAMPLE_RATE
+     @Volatile private var firstSduNanos = 0L
+     @Volatile private var lastSduNanos = 0L
++    @Volatile private var maxSduGapMs = 0L
++    @Volatile private var slowSduGaps = 0
++    private val emptyAus = AtomicInteger()
++    private val truncatedAus = AtomicInteger()
+     private var decodedOutputReported = false
+     private val worker = Thread(::decodeLoop, "librepods-hires-mic").apply { start() }
+ 
+@@ -41,6 +45,10 @@
+         if (count == 1L) {
+             firstSduNanos = nowNanos
+             Log.i(TAG, "Received first AirPods AAC-ELD SDU (${sdu.size} bytes)")
++        } else {
++            val gapMs = (nowNanos - lastSduNanos) / 1_000_000L
++            if (gapMs > maxSduGapMs) maxSduGapMs = gapMs
++            if (gapMs > 60L) slowSduGaps++
+         }
+         lastSduNanos = nowNanos
+         if (running.get() && !sdus.offer(sdu.copyOf())) {
+@@ -133,7 +141,9 @@
+             val spanSeconds = (lastSduNanos - firstSduNanos) / 1_000_000_000.0
+             val measuredRate = if (spanSeconds > 1.0) (decodedBytes / 2.0 / spanSeconds).toInt() else 0
+             Log.i(TAG, "Capture ended: SDUs=${receivedSdus.get()}, decodedPcmBytes=$decodedBytes, " +
+-                "maxPeak=${maximumDecodedPeak.get() / 32768f}, measuredRate=${measuredRate}Hz")
++                "maxPeak=${maximumDecodedPeak.get() / 32768f}, measuredRate=${measuredRate}Hz, " +
++                "maxSduGapMs=$maxSduGapMs, sduGapsOver60ms=$slowSduGaps, " +
++                "emptyAus=${emptyAus.get()}, truncatedAus=${truncatedAus.get()}")
+             onStopped(if (failure == null) Result.success(outputFile) else Result.failure(failure!!))
+         }
+     }
+@@ -205,8 +215,11 @@
+         while (offset + 5 <= sdu.size) {
+             val size = sdu[offset + 4].toInt() and 0xff
+             val start = offset + 5
+-            if (start + size > sdu.size) break
+-            if (size > 0) result += sdu.copyOfRange(start, start + size)
++            if (start + size > sdu.size) {
++                truncatedAus.incrementAndGet()
++                break
++            }
++            if (size > 0) result += sdu.copyOfRange(start, start + size) else emptyAus.incrementAndGet()
+             offset = start + size
+         }
+         return result
