@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import dev.oai.microuter.PolyphaseResampler
 
 /** A capture ended without a single decoded PCM byte: the AirPods sent nothing decodable. */
 class NoDecodableAudioException(message: String) : IllegalStateException(message)
@@ -30,8 +31,15 @@ class HiResMicRecorder(
     private val receivedSdus = AtomicLong()
     private val maximumDecodedPeak = AtomicInteger()
     @Volatile private var decodedSampleRate = SAMPLE_RATE
+    // The WAV is written at a standard 48 kHz. 64 kHz files can stutter or play at the wrong
+    // speed in some players; EarPort/PipeWire likewise hand consumers a rate they support.
+    private val wavResampler = PolyphaseResampler(SAMPLE_RATE, WAV_SAMPLE_RATE)
     @Volatile private var firstSduNanos = 0L
     @Volatile private var lastSduNanos = 0L
+    @Volatile private var maxSduGapMs = 0L
+    @Volatile private var slowSduGaps = 0
+    private val emptyAus = AtomicInteger()
+    private val truncatedAus = AtomicInteger()
     private var decodedOutputReported = false
     private val worker = Thread(::decodeLoop, "librepods-hires-mic").apply { start() }
 
@@ -41,6 +49,10 @@ class HiResMicRecorder(
         if (count == 1L) {
             firstSduNanos = nowNanos
             Log.i(TAG, "Received first AirPods AAC-ELD SDU (${sdu.size} bytes)")
+        } else {
+            val gapMs = (nowNanos - lastSduNanos) / 1_000_000L
+            if (gapMs > maxSduGapMs) maxSduGapMs = gapMs
+            if (gapMs > 60L) slowSduGaps++
         }
         lastSduNanos = nowNanos
         if (running.get() && !sdus.offer(sdu.copyOf())) {
@@ -56,6 +68,8 @@ class HiResMicRecorder(
     }
 
     private fun decodeLoop() {
+        // This thread feeds a real-time stream, so it should not be starved by the foreground app.
+        try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) } catch (_: Throwable) { }
         var decoder: MediaCodec? = null
         var wav: WavWriter? = null
         var failure: Throwable? = null
@@ -133,9 +147,21 @@ class HiResMicRecorder(
             val spanSeconds = (lastSduNanos - firstSduNanos) / 1_000_000_000.0
             val measuredRate = if (spanSeconds > 1.0) (decodedBytes / 2.0 / spanSeconds).toInt() else 0
             Log.i(TAG, "Capture ended: SDUs=${receivedSdus.get()}, decodedPcmBytes=$decodedBytes, " +
-                "maxPeak=${maximumDecodedPeak.get() / 32768f}, measuredRate=${measuredRate}Hz")
+                "maxPeak=${maximumDecodedPeak.get() / 32768f}, measuredRate=${measuredRate}Hz, " +
+                "maxSduGapMs=$maxSduGapMs, sduGapsOver60ms=$slowSduGaps, " +
+                "emptyAus=${emptyAus.get()}, truncatedAus=${truncatedAus.get()}")
             onStopped(if (failure == null) Result.success(outputFile) else Result.failure(failure!!))
         }
+    }
+
+    /** Decoded 64 kHz PCM16 LE to 48 kHz PCM16 LE bytes for the WAV file. */
+    private fun toWavBytes(pcm: ByteArray): ByteArray {
+        val samples = ShortArray(pcm.size / 2)
+        java.nio.ByteBuffer.wrap(pcm).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples)
+        val resampled = wavResampler.process(samples, samples.size)
+        val bytes = ByteArray(resampled.size * 2)
+        java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(resampled)
+        return bytes
     }
 
     private fun drainOutput(
@@ -170,7 +196,7 @@ class HiResMicRecorder(
                     decodedSampleRate = SAMPLE_RATE
                     Log.i(TAG, "AAC-ELD decoder PCM format: reported rate=${sampleRate}Hz channels=$channels " +
                         "encoding=$encoding; labelling output as ${SAMPLE_RATE}Hz")
-                    if (file != null) writer = writer ?: WavWriter(file, SAMPLE_RATE, channels)
+                    if (file != null) writer = writer ?: WavWriter(file, WAV_SAMPLE_RATE, channels)
                 }
                 index >= 0 -> {
                     val output = decoder.getOutputBuffer(index)
@@ -188,7 +214,7 @@ class HiResMicRecorder(
                             Log.i(TAG, "Decoded first AirPods PCM buffer (${pcm.size} bytes, peak=$level)")
                         }
                         onPcm(pcm, decodedSampleRate)
-                        writer?.write(output)
+                        writer?.write(toWavBytes(pcm))
                         bytesWritten += info.size
                     }
                     val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
@@ -205,8 +231,11 @@ class HiResMicRecorder(
         while (offset + 5 <= sdu.size) {
             val size = sdu[offset + 4].toInt() and 0xff
             val start = offset + 5
-            if (start + size > sdu.size) break
-            if (size > 0) result += sdu.copyOfRange(start, start + size)
+            if (start + size > sdu.size) {
+                truncatedAus.incrementAndGet()
+                break
+            }
+            if (size > 0) result += sdu.copyOfRange(start, start + size) else emptyAus.incrementAndGet()
             offset = start + size
         }
         return result
@@ -229,6 +258,11 @@ class HiResMicRecorder(
         init {
             output.setLength(0)
             output.write(ByteArray(44))
+        }
+
+        fun write(bytes: ByteArray) {
+            output.write(bytes)
+            dataBytes += bytes.size
         }
 
         fun write(buffer: ByteBuffer) {
@@ -259,6 +293,7 @@ class HiResMicRecorder(
     companion object {
         private const val TAG = "HiResMicRecorder"
         private const val SAMPLE_RATE = 64000
+        private const val WAV_SAMPLE_RATE = 48000
         private const val CHANNELS = 1
         private const val HEADER_LENGTH = 22
         private const val FRAME_DURATION_US = 7500L

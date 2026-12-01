@@ -55,11 +55,24 @@ public final class MicRouterUserService extends IMicRouter.Stub {
     private static final int SAMPLE_RATE = 48_000;
     private static final int TONE_HZ = 440;
     private static final int FRAMES_PER_BUFFER = 960; // 20 ms at 48 kHz
-    private static final double PCM_FIXED_GAIN = 5.0;
-    private static final int PCM_PEAK_LIMIT = 31_129; // 95% of full scale
-    private static final int PCM_PRIME_CHUNKS = 6; // about 45 ms, like EarPort's PipeWire ring
     private static final long PCM_QUEUE_POLL_MS = 5L;
-    private static final long PARTIAL_PCM_FLUSH_MS = 60L;
+    // Jitter buffer, after EarPort's ring: the AirPods deliver about four 7.5 ms frames every
+    // 30 ms. Nothing plays until JITTER_PRIME_MS is queued; if it runs dry it plays silence and
+    // primes again; anything beyond JITTER_MAX_LATENCY_MS is dropped (the AirPods' clock drifts).
+    // A voice message does not care about 150 ms of extra delay, but Bluetooth stalls of 60-150 ms
+    // (2.4 GHz Wi-Fi nearby) are what make it stutter: in simulation a 60 ms cushion dropped out
+    // about three times a minute under such stalls, 180 ms about zero to one.
+    private static final int JITTER_PRIME_MS = 180;
+    private static final int JITTER_MAX_LATENCY_MS = 500;
+    // Debug: dump exactly what is injected so it can be listened to (adb pull). Plays the role of
+    // "is the stream already broken before Android and Telegram touch it?".
+    private static final boolean DEBUG_TAP_INJECTED = true;
+    private static final String DEBUG_TAP_PATH = "/data/local/tmp/microuter-injected.wav";
+    private static final int DEBUG_TAP_MAX_SECONDS = 90;
+    // Automatic gain, after EarPort (which uses 0.5 / 16). A fixed x5 was too loud and clipped.
+    private static final boolean AGC_ENABLED = true;
+    private static final float AGC_TARGET_PEAK = 0.30f;  // about -10 dBFS
+    private static final float AGC_MAX_GAIN = 10.0f;
     private static final double TWO_PI = Math.PI * 2.0;
 
     // Diagnostic A/B source. Shaped like the real AirPods path: mono PCM16, 64 kHz, one
@@ -69,7 +82,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
     private static final int SYNTHETIC_CHUNKS_PER_BURST = 4;
     private static final long SYNTHETIC_BURST_INTERVAL_MS = 30L;
     private static final long SYNTHETIC_STARTUP_DELAY_MS = 150L; // stands in for AirPods mic-start latency
-    private static final double SYNTHETIC_AMPLITUDE = 1800.0;    // x PCM_FIXED_GAIN, like real mic PCM
+    private static final double SYNTHETIC_AMPLITUDE = 6000.0;
     private static final long SYNTHETIC_MAX_RUN_MS = 10 * 60_000L;
     // Applies to the real (LibrePods-fed) AUTO path. true = keep the injector AudioTrack
     // running with silence while no app is routed (what the README describes). false = the
@@ -112,7 +125,12 @@ public final class MicRouterUserService extends IMicRouter.Stub {
             }
         }
     };
-    private final ArrayBlockingQueue<short[]> pcmQueue = new ArrayBlockingQueue<>(24);
+    private final Object pcmLock = new Object();
+    private final PcmJitterBuffer jitter = new PcmJitterBuffer(
+            SAMPLE_RATE, SAMPLE_RATE * JITTER_PRIME_MS / 1000, SAMPLE_RATE * JITTER_MAX_LATENCY_MS / 1000);
+    private final PcmAgc agc = new PcmAgc(AGC_TARGET_PEAK, AGC_MAX_GAIN);
+    private PolyphaseResampler resampler;
+    private int resamplerInRate;
     private final AtomicLong pcmChunksReceived = new AtomicLong();
     private final AtomicLong pcmBytesReceived = new AtomicLong();
     private final AtomicLong pcmChunksDropped = new AtomicLong();
@@ -156,12 +174,6 @@ public final class MicRouterUserService extends IMicRouter.Stub {
 
     // Stateful linear resampler: AirPods AAC-ELD is decoded as mono PCM16 at 64 kHz;
     // the PixelOS Remote Submix profile in the user's dump is 48 kHz stereo.
-    private long inputFramesSeen;
-    private double nextOutputPosition;
-    private short previousInputSample;
-    private boolean hasPreviousInputSample;
-    private int currentInputRate = 64_000;
-    private int currentInputChannels = 1;
 
     @Keep
     public MicRouterUserService(Context context) {
@@ -326,7 +338,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
                     + " channels=" + channels + " auto=" + autoRoutingEnabled
                     + " routedSessions=" + routedSessionCount);
         }
-        // Synthetic A/B: only the internal generator may feed the queue.
+        // Synthetic A/B: only the internal generator may feed the buffer.
         if (syntheticSource && Binder.getCallingPid() != Process.myPid()) return;
         if (pcm == null || pcm.length < 2 || !autoRoutingEnabled || routedSessionCount <= 0) return;
         if (sampleRate < 8_000 || sampleRate > 192_000 || channels < 1 || channels > 2) {
@@ -337,25 +349,21 @@ public final class MicRouterUserService extends IMicRouter.Stub {
         if (receivedChunk == 1) Log.i(TAG, "Received first AirPods PCM chunk: " + pcm.length
                 + " bytes at " + sampleRate + " Hz, channels=" + channels);
         pcmBytesReceived.addAndGet(pcm.length);
-        short[] output;
         try {
-            synchronized (this) {
-                output = resampleAndExpand(pcm, sampleRate, channels);
+            short[] mono = toMono(pcm, channels);
+            short[] converted;
+            synchronized (pcmLock) {
+                if (resampler == null || resamplerInRate != sampleRate) {
+                    resampler = new PolyphaseResampler(sampleRate, SAMPLE_RATE);
+                    resamplerInRate = sampleRate;
+                }
+                converted = resampler.process(mono, mono.length);
+                if (AGC_ENABLED) agc.process(converted, converted.length, SAMPLE_RATE);
             }
+            if (converted.length > 0) jitter.push(converted, converted.length);
         } catch (Throwable error) {
             lastError = "PCM conversion: " + rootCause(error);
             Log.e(TAG, "PCM conversion failed", error);
-            return;
-        }
-        if (output == null || output.length == 0) return;
-        if (!pcmQueue.offer(output)) {
-            // Bound latency: discard the oldest queued audio rather than building a backlog.
-            pcmQueue.poll();
-            if (!pcmQueue.offer(output)) {
-                pcmChunksDropped.incrementAndGet();
-                return;
-            }
-            pcmChunksDropped.incrementAndGet();
         }
     }
 
@@ -734,7 +742,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
             unroutedLogged.clear();
         }
         if (routed == 0) {
-            pcmQueue.clear();
+            jitter.reset();
             resetResampler();
         }
         Log.i(TAG, "Recording configurations: active=" + active + " routedToOurSubmix=" + routed
@@ -847,116 +855,152 @@ public final class MicRouterUserService extends IMicRouter.Stub {
         }
     }
 
+    /**
+     * Feeds the Remote Submix for as long as AUTO routing runs, and never pauses the injector.
+     * A paused injector made Android move apps off the virtual mic (the routing flapped, and a
+     * recorder opened while it was paused was never routed at all), so every 20 ms this writes
+     * either AirPods audio or silence, like EarPort's PipeWire source that always fills its
+     * buffer. Audio comes through a jitter buffer that primes, plays silence if it runs dry,
+     * and primes again, instead of draining whatever arrives and sitting at zero cushion.
+     */
     private void writeAutoLoop(AudioTrack track) {
-        // Decoder callbacks commonly arrive in bursts (about 4 AAC frames/30 ms).
-        // Prime about 45 ms before playback, then do not append silence to the
-        // RemoteSubmix while Telegram is recording.
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+            Log.i(TAG, "Writer thread priority raised to URGENT_AUDIO");
+        } catch (Throwable error) {
+            Log.w(TAG, "Could not raise writer thread priority: " + rootCause(error));
+        }
+        short[] mono = new short[FRAMES_PER_BUFFER];
         short[] block = new short[FRAMES_PER_BUFFER * 2];
         short[] silence = new short[FRAMES_PER_BUFFER * 2];
+        boolean routedBefore = false;
+        boolean wasPrimed = false;
+        long lastUnderruns = 0L;
+        long lastTrims = 0L;
         boolean idleSilenceLogged = false;
-        int blockSamples = 0;
-        long partialBlockStartedMs = 0L;
-        boolean primed = false;
+        WavTap tap = null;
+        // Per-route statistics, logged when the route ends.
+        long routeStartNanos = 0L;
+        long lastLoopNanos = 0L;
+        long maxLoopGapMs = 0L;
+        long lateLoops = 0L;
+        long routeBlocks = 0L;
+        long audioBlocks = 0L;
+        long partialBlocks = 0L;
+        long silenceAfterAudio = 0L;
+        boolean audioStarted = false;
         try {
             while (running && "AUTO".equals(mode)) {
-                if (routeStartPending.getAndSet(false)) {
-                    if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
-                    track.flush();
-                    blockSamples = 0;
-                    partialBlockStartedMs = 0L;
-                    primed = false;
-                }
-
+                long nowNanos = System.nanoTime();
                 if (routedSessionCount <= 0) {
-                    if (idleSilence) {
-                        // Keep a live source feeding the Remote Submix while nothing is
-                        // routed, so the submix is not idle when an app opens its recorder.
-                        blockSamples = 0;
-                        partialBlockStartedMs = 0L;
-                        primed = false;
-                        if (!idleSilenceLogged) {
-                            idleSilenceLogged = true;
-                            Log.i(TAG, "Idle: injector kept running with silence (idleSilence=true)");
-                        }
-                        writeIdleSilence(track, silence);
-                        continue;
+                    if (routedBefore) {
+                        routedBefore = false;
+                        wasPrimed = false;
+                        jitter.reset();
+                        logRouteSummary(track, routeStartNanos, routeBlocks, audioBlocks, partialBlocks,
+                                silenceAfterAudio, maxLoopGapMs, lateLoops, tap);
+                        if (tap != null) { tap.close(); tap = null; }
                     }
-                    if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
-                    if (blockSamples > 0) {
-                        Arrays.fill(block, (short) 0);
-                        blockSamples = 0;
-                        partialBlockStartedMs = 0L;
+                    if (!idleSilenceLogged) {
+                        idleSilenceLogged = true;
+                        Log.i(TAG, "Idle: injector kept running with silence");
                     }
-                    primed = false;
-                    pcmQueue.poll(PCM_QUEUE_POLL_MS, TimeUnit.MILLISECONDS);
+                    writeIdleSilence(track, silence);
                     continue;
                 }
-
-                if (!primed) {
-                    if (pcmQueue.size() < PCM_PRIME_CHUNKS) {
-                        SystemClock.sleep(PCM_QUEUE_POLL_MS);
-                        continue;
+                boolean startPending = routeStartPending.getAndSet(false);
+                if (!routedBefore || startPending) {
+                    if (routedBefore) {
+                        logRouteSummary(track, routeStartNanos, routeBlocks, audioBlocks, partialBlocks,
+                                silenceAfterAudio, maxLoopGapMs, lateLoops, tap);
+                        if (tap != null) { tap.close(); tap = null; }
                     }
-                    track.play();
-                    primed = true;
-                    Log.i(TAG, "Starting RemoteSubmix playback after PCM prebuffer: chunks=" + pcmQueue.size());
-                }
-
-                short[] chunk = pcmQueue.poll(PCM_QUEUE_POLL_MS, TimeUnit.MILLISECONDS);
-                if (chunk == null) {
-                    if (blockSamples > 0
-                            && SystemClock.uptimeMillis() - partialBlockStartedMs >= PARTIAL_PCM_FLUSH_MS) {
-                        // Flush the tail only after a longer packet gap.
-                        Arrays.fill(block, blockSamples, block.length, (short) 0);
-                        writeAutoBlock(track, block);
-                        blockSamples = 0;
-                        partialBlockStartedMs = 0L;
+                    routedBefore = true;
+                    wasPrimed = false;
+                    jitter.reset();
+                    routeStartNanos = nowNanos;
+                    lastLoopNanos = 0L;
+                    maxLoopGapMs = 0L;
+                    lateLoops = 0L;
+                    routeBlocks = 0L;
+                    audioBlocks = 0L;
+                    partialBlocks = 0L;
+                    silenceAfterAudio = 0L;
+                    audioStarted = false;
+                    if (DEBUG_TAP_INJECTED) {
+                        tap = WavTap.open(DEBUG_TAP_PATH, SAMPLE_RATE, 2, DEBUG_TAP_MAX_SECONDS);
+                        if (tap == null) Log.w(TAG, "Could not open " + DEBUG_TAP_PATH + " for the injected-audio dump");
                     }
-                    continue;
+                    Log.i(TAG, "Route started; injector keeps running, waiting for "
+                            + JITTER_PRIME_MS + " ms of AirPods audio");
                 }
+                if (lastLoopNanos != 0L) {
+                    long gapMs = (nowNanos - lastLoopNanos) / 1_000_000L;
+                    if (gapMs > maxLoopGapMs) maxLoopGapMs = gapMs;
+                    if (gapMs > 45L) lateLoops++;
+                }
+                lastLoopNanos = nowNanos;
 
-                int sourceOffset = 0;
-                while (sourceOffset < chunk.length) {
-                    if (blockSamples == 0) partialBlockStartedMs = SystemClock.uptimeMillis();
-                    int count = Math.min(block.length - blockSamples, chunk.length - sourceOffset);
-                    System.arraycopy(chunk, sourceOffset, block, blockSamples, count);
-                    sourceOffset += count;
-                    blockSamples += count;
-                    if (blockSamples == block.length) {
-                        writeAutoBlock(track, block);
-                        blockSamples = 0;
-                        partialBlockStartedMs = 0L;
-                    }
+                int got = jitter.pull(mono, FRAMES_PER_BUFFER);
+                boolean primed = jitter.isPrimed();
+                if (primed && !wasPrimed) {
+                    Log.i(TAG, "Jitter buffer primed; playing AirPods audio (fill="
+                            + (jitter.fillFrames() * 1000L / SAMPLE_RATE) + " ms)");
                 }
+                wasPrimed = primed;
+                long underruns = jitter.underruns();
+                if (underruns != lastUnderruns) {
+                    lastUnderruns = underruns;
+                    Log.w(TAG, "Jitter buffer ran dry (" + underruns
+                            + " total): silence until it is primed again");
+                }
+                long trims = jitter.trims();
+                if (trims != lastTrims) {
+                    lastTrims = trims;
+                    Log.i(TAG, "Jitter buffer trimmed to its prime level (" + trims + " total)");
+                }
+                routeBlocks++;
+                if (got > 0) {
+                    audioBlocks++;
+                    audioStarted = true;
+                    if (got < FRAMES_PER_BUFFER) partialBlocks++;
+                } else if (audioStarted) {
+                    silenceAfterAudio++;
+                }
+                for (int i = 0; i < FRAMES_PER_BUFFER; i++) {
+                    block[2 * i] = mono[i];
+                    block[2 * i + 1] = mono[i];
+                }
+                if (got > 0 && firstPcmTrackWriteLogged.compareAndSet(false, true)) {
+                    Log.i(TAG, "First AirPods audio block written to the injector: frames=" + got
+                            + " agcGain=" + agc.gain());
+                }
+                if (tap != null) tap.write(block, block.length);
+                if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) track.play();
+                writeTrack(track, block);
             }
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
         } catch (Throwable error) {
             lastError = rootCause(error).toString();
             Log.e(TAG, "Auto PCM writer stopped", error);
             running = false;
+        } finally {
+            if (tap != null) tap.close();
         }
     }
 
-    private void writeAutoBlock(AudioTrack track, short[] block) {
-        int inputPeak = 0;
-        for (short sample : block) inputPeak = Math.max(inputPeak, Math.abs((int) sample));
-        boolean firstBlock = firstPcmTrackWriteLogged.compareAndSet(false, true);
-        int outputPeak = 0;
-        for (int i = 0; i < block.length; i++) {
-            int value = (int) Math.round(block[i] * PCM_FIXED_GAIN);
-            value = Math.max(-PCM_PEAK_LIMIT, Math.min(PCM_PEAK_LIMIT, value));
-            block[i] = (short) value;
-            outputPeak = Math.max(outputPeak, Math.abs(value));
-        }
-        int written = writeTrack(track, block);
-        if (firstBlock) {
-            Log.i(TAG, "Writing AirPods PCM block into AudioTrack: inputPeak=" + (inputPeak / 32768f)
-                    + " fixedGain=" + PCM_FIXED_GAIN
-                    + " outputPeak=" + (outputPeak / 32768f) + " shortsWritten=" + written
-                    + " underruns=" + track.getUnderrunCount());
-        }
+    private void logRouteSummary(AudioTrack track, long startNanos, long blocks, long audioBlocks,
+                                 long partialBlocks, long silenceAfterAudio, long maxLoopGapMs,
+                                 long lateLoops, WavTap tap) {
+        long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        Log.i(TAG, "Route summary: duration=" + durationMs + "ms blocks=" + blocks
+                + " audioBlocks=" + audioBlocks + " partialBlocks=" + partialBlocks
+                + " silenceBlocksAfterAudio=" + silenceAfterAudio
+                + " jitterUnderruns=" + jitter.underruns() + " jitterTrims=" + jitter.trims()
+                + " writerMaxLoopGapMs=" + maxLoopGapMs + " writerLateLoops(>45ms)=" + lateLoops
+                + " trackUnderruns=" + track.getUnderrunCount()
+                + (tap != null ? " dump=" + DEBUG_TAP_PATH + " (" + tap.dataBytes() / 1024 + " KiB)" : ""));
     }
+
 
     /** Blocking silence write that paces the idle loop at real time without touching counters. */
     private void writeIdleSilence(AudioTrack track, short[] silence) {
@@ -1080,73 +1124,25 @@ public final class MicRouterUserService extends IMicRouter.Stub {
         return offset;
     }
 
-    /** Converts PCM16 LE (normally mono 64 kHz) to interleaved stereo PCM16 48 kHz. */
-    private short[] resampleAndExpand(byte[] pcm, int sampleRate, int channels) {
-        int frameBytes = 2 * channels;
-        int frames = pcm.length / frameBytes;
-        if (frames <= 1) return new short[0];
-        if (sampleRate != currentInputRate || channels != currentInputChannels) {
-            resetResampler();
-            currentInputRate = sampleRate;
-            currentInputChannels = channels;
-        }
+    /** PCM16 LE (mono or stereo) to mono samples. */
+    private static short[] toMono(byte[] pcm, int channels) {
+        int frames = pcm.length / (2 * channels);
         ByteBuffer input = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN);
         short[] mono = new short[frames];
         for (int i = 0; i < frames; i++) {
-            int left = input.getShort();
-            int sample = left;
-            if (channels == 2) sample = (left + input.getShort()) / 2;
+            int sample = input.getShort();
+            if (channels == 2) sample = (sample + input.getShort()) / 2;
             mono[i] = (short) sample;
         }
-
-        long chunkStart = inputFramesSeen;
-        long chunkEnd = chunkStart + frames;
-        double step = (double) sampleRate / SAMPLE_RATE;
-        short[] resampled = new short[(int) Math.ceil(frames * (double) SAMPLE_RATE / sampleRate) + 2];
-        int outputFrames = 0;
-        while (true) {
-            long leftIndex = (long) Math.floor(nextOutputPosition);
-            long rightIndex = leftIndex + 1;
-            if (rightIndex >= chunkEnd) break;
-            short left = sampleAt(leftIndex, chunkStart, mono);
-            short right = sampleAt(rightIndex, chunkStart, mono);
-            double fraction = nextOutputPosition - leftIndex;
-            int value = (int) Math.round(left + (right - left) * fraction);
-            short sample = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, value));
-            if (outputFrames >= resampled.length) {
-                resampled = Arrays.copyOf(resampled, resampled.length * 2);
-            }
-            resampled[outputFrames++] = sample;
-            nextOutputPosition += step;
-        }
-        previousInputSample = mono[frames - 1];
-        hasPreviousInputSample = true;
-        inputFramesSeen = chunkEnd;
-        short[] stereo = new short[outputFrames * 2];
-        for (int i = 0; i < outputFrames; i++) {
-            short sample = resampled[i];
-            stereo[i * 2] = sample;
-            stereo[i * 2 + 1] = sample;
-        }
-        return stereo;
+        return mono;
     }
 
-    private short sampleAt(long absoluteIndex, long chunkStart, short[] chunk) {
-        if (absoluteIndex < chunkStart) {
-            if (absoluteIndex == chunkStart - 1 && hasPreviousInputSample) return previousInputSample;
-            return chunk[0];
-        }
-        int local = (int) (absoluteIndex - chunkStart);
-        return chunk[Math.max(0, Math.min(chunk.length - 1, local))];
-    }
 
     private void resetResampler() {
-        inputFramesSeen = 0;
-        nextOutputPosition = 0.0;
-        previousInputSample = 0;
-        hasPreviousInputSample = false;
-        currentInputRate = 64_000;
-        currentInputChannels = 1;
+        synchronized (pcmLock) {
+            if (resampler != null) resampler.reset();
+            agc.reset();
+        }
     }
 
     private void stopCaptureMonitor() {
@@ -1165,7 +1161,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
         activeSessionCount = 0;
         routedSessionCount = 0;
         lastCaptureDetails = "no recording sessions";
-        pcmQueue.clear();
+        jitter.reset();
         resetResampler();
     }
 
@@ -1250,7 +1246,11 @@ public final class MicRouterUserService extends IMicRouter.Stub {
                 + "; framesWritten=" + framesWritten.get()
                 + "; pcmChunksReceived=" + pcmChunksReceived.get()
                 + "; pcmBytesReceived=" + pcmBytesReceived.get()
-                + "; pcmChunksDropped=" + pcmChunksDropped.get()
+                + "; jitterFillMs=" + (jitter.fillFrames() * 1000L / SAMPLE_RATE)
+                + "; jitterUnderruns=" + jitter.underruns()
+                + "; jitterTrims=" + jitter.trims()
+                + "; jitterOverflowFrames=" + jitter.overflowFrames()
+                + "; agcGain=" + agc.gain()
                 + "; lastWriteResult=" + lastWriteResult
                 + "; lastError=" + lastError;
     }
@@ -1260,6 +1260,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
         pcmChunksReceived.set(0);
         pcmBytesReceived.set(0);
         pcmChunksDropped.set(0);
+        jitter.resetCounters();
         lastWriteResult = 0;
         lastError = "none";
     }
