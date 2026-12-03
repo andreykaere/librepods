@@ -48,7 +48,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "me.kavishdevar.librepods"
+        applicationId = "me.kavishdevar.librepods.hires.mic"
         targetSdk = 37
         versionCode = appVersionCode
         versionName = appVersionName
