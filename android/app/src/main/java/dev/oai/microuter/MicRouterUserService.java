@@ -66,7 +66,7 @@ public final class MicRouterUserService extends IMicRouter.Stub {
     private static final int JITTER_MAX_LATENCY_MS = 500;
     // Debug: dump exactly what is injected so it can be listened to (adb pull). Plays the role of
     // "is the stream already broken before Android and Telegram touch it?".
-    private static final boolean DEBUG_TAP_INJECTED = true;
+    private static final boolean DEBUG_TAP_INJECTED = false;
     private static final String DEBUG_TAP_PATH = "/data/local/tmp/microuter-injected.wav";
     private static final int DEBUG_TAP_MAX_SECONDS = 90;
     // Automatic gain, after EarPort (which uses 0.5 / 16). A fixed x5 was too loud and clipped.
